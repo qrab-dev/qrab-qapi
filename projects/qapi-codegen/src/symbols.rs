@@ -111,6 +111,8 @@ pub(crate) struct SchemaNames {
     roles: BTreeMap<String, String>,
     unions: BTreeMap<String, BTreeSet<Version>>,
     aliases: BTreeMap<String, String>,
+    /// The commands that name a struct of their own Rust name as their
+    /// arguments: `(command, struct, release)`.
     shared_requests: BTreeSet<(String, String, Version)>,
     shared_roots: HashSet<String>,
     declarations: BTreeMap<String, BTreeMap<Version, Kind>>,
@@ -186,7 +188,7 @@ impl SchemaNames {
                         && rustify_name(name) == rustify_name(data)
                     {
                         self.shared_requests.insert((
-                            rustify_name(name),
+                            name.to_owned(),
                             data.to_string(),
                             version,
                         ));
@@ -464,27 +466,51 @@ impl SchemaNames {
             }
         }
         self.separate_requests.extend(self.command_runs.keys().cloned());
-        for (root, data, _) in &self.shared_requests {
-            for (command, present) in &self.commands {
-                if rustify_name(command) == *root
-                    && self.declarations.get(data).is_some_and(|versions| {
-                        versions
-                            .keys()
-                            .any(|version| !present.contains(version))
-                    })
-                {
-                    self.separate_requests.insert(command.clone());
-                }
+        // A command is its argument struct only when it names the struct in
+        // every release that declares the struct, by the spelling that the
+        // release has. One that the struct outlives, or that has other
+        // arguments in one of those releases, would leave a struct that is
+        // the command in a part of its lifetime, so the command has a
+        // request type of its own throughout. Another command of the same
+        // Rust name does not change that.
+        let identity_of: HashMap<&str, usize> = identities
+            .iter()
+            .enumerate()
+            .flat_map(|(index, (_, spellings, _))| {
+                spellings.iter().map(move |spelling| (spelling.as_str(), index))
+            })
+            .collect();
+        let mut checked = HashSet::new();
+        for (sharing, data, _) in &self.shared_requests {
+            let Some(&index) = identity_of.get(data.as_str()) else {
+                continue;
+            };
+            if !checked.insert((sharing, index)) {
+                continue;
+            }
+            let (_, spellings, history) = &identities[index];
+            let whole = history.keys().all(|version| {
+                spellings.iter().any(|spelling| {
+                    self.shared_requests.contains(&(
+                        sharing.clone(),
+                        spelling.clone(),
+                        *version,
+                    ))
+                })
+            });
+            if !whole {
+                self.separate_requests.insert(sharing.clone());
             }
         }
         // A later named DTO can continue an earlier anonymous request type.
-        for (root, data, version) in &self.shared_requests {
+        for (sharing, data, version) in &self.shared_requests {
+            let root = rustify_name(sharing);
             let split = self
                 .separate_requests
                 .iter()
-                .any(|name| rustify_name(name) == *root);
-            if !split && &self.type_name_at(data, *version) == root {
-                self.shared_roots.insert(root.clone());
+                .any(|name| rustify_name(name) == root);
+            if !split && self.type_name_at(data, *version) == root {
+                self.shared_roots.insert(root);
             }
         }
     }
@@ -826,6 +852,89 @@ mod tests {
         )]);
         assert!(!plan.separate_request("same"));
         assert!(!plan.data_symbols().contains("Same"));
+        // The command is there in every release of the struct, and names it
+        // in one of them only: before, after, or beside another struct.
+        let shared =
+            "{'struct':'Part','data':{}} {'command':'part','data':'Part'}";
+        for apart in [
+            "{'struct':'Part','data':{}} {'command':'part','data':{'a':'int'}}",
+            "{'struct':'Part','data':{}} {'command':'part'}",
+            "{'struct':'Part','data':{}} {'struct':'Other','data':{}}
+             {'command':'part','data':'Other'}",
+        ] {
+            for releases in [[shared, apart], [apart, shared]] {
+                let plan = planned(&[
+                    ((5, 0, 0), releases[0]),
+                    ((5, 1, 0), releases[1]),
+                ]);
+                assert!(plan.separate_request("part"), "{releases:?}");
+                assert!(plan.data_symbols().contains("Part"), "{releases:?}");
+            }
+        }
+        // A struct that a release adds for the arguments that the command
+        // had before continues the command's request type.
+        let plan = planned(&[
+            ((5, 0, 0), "{'command':'grown','data':{'a':'int'}}"),
+            (
+                (5, 1, 0),
+                "{'struct':'Grown','data':{'a':'int'}}
+                 {'command':'grown','data':'Grown'}",
+            ),
+        ]);
+        assert!(!plan.separate_request("grown"));
+        assert!(!plan.data_symbols().contains("Grown"));
+        // A struct that a release spells differently is the same struct:
+        // the command names it in one of its releases only.
+        for releases in [
+            [
+                "{'struct':'DoIT','data':{}} {'command':'do-it','data':'DoIT'}",
+                "{'struct':'DoIt','data':{}} {'command':'do-it','data':{'a':'int'}}",
+            ],
+            [
+                "{'struct':'DoIT','data':{}} {'command':'do-it','data':{'a':'int'}}",
+                "{'struct':'DoIt','data':{}} {'command':'do-it','data':'DoIt'}",
+            ],
+            [
+                "{'struct':'DoIT','data':{}}",
+                "{'struct':'DoIt','data':{}} {'command':'do-it','data':'DoIt'}",
+            ],
+        ] {
+            let plan =
+                planned(&[((5, 0, 0), releases[0]), ((5, 1, 0), releases[1])]);
+            assert!(plan.separate_request("do-it"), "{releases:?}");
+            assert!(plan.data_symbols().contains("DoIt"), "{releases:?}");
+        }
+        // Named under the spelling of each release, it stays the command.
+        let plan = planned(&[
+            (
+                (5, 0, 0),
+                "{'struct':'DoIT','data':{}} {'command':'do-it','data':'DoIT'}",
+            ),
+            (
+                (5, 1, 0),
+                "{'struct':'DoIt','data':{}} {'command':'do-it','data':'DoIt'}",
+            ),
+        ]);
+        assert!(!plan.separate_request("do-it"));
+        assert!(!plan.data_symbols().contains("DoIt"));
+        // Another command of the same Rust name, which never names the
+        // struct, leaves the first one its struct.
+        let plan = planned(&[
+            (
+                (5, 0, 0),
+                "{'struct':'Request1','data':{}}
+                 {'command':'request-1','data':'Request1'}
+                 {'command':'request1','data':{'b':'str'}}",
+            ),
+            (
+                (5, 1, 0),
+                "{'command':'request-1','data':{'a':'int'}}
+                 {'command':'request1','data':{'b':'str'}}",
+            ),
+        ]);
+        assert!(!plan.separate_request("request-1"));
+        assert!(!plan.separate_request("request1"));
+        assert!(!plan.data_symbols().contains("Request1"));
     }
 
     #[test]

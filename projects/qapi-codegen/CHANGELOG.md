@@ -15,6 +15,12 @@ The output for the pinned QEMU releases is unchanged.
   in. The second coalescing used a position that the first had made
   stale: the generator panicked with an index out of bounds, or wrote a
   return type with the release of another.
+- A command that names a struct of its own Rust name as its arguments
+  in some of the struct's releases only, with other arguments in the
+  rest, is one command type with a `Command` suffix over its whole
+  lifetime, and the struct is data alone. The struct was a command too,
+  under the struct's name as its wire name or with the lifetime of the
+  struct, beside a second command type for the other releases.
 
 ## 0.2.0
 

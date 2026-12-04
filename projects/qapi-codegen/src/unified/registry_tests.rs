@@ -683,6 +683,162 @@ fn a_command_named_like_its_response_gets_a_command_type() {
     assert_eq!(field_names(&response.ir), ["pid"]);
 }
 
+/// A command that names a struct of its own Rust name as its arguments in
+/// a part of the struct's releases is one command over all of its own, with
+/// its wire name, and the struct is no command.
+#[test]
+fn a_command_that_shares_its_argument_struct_in_some_releases_is_one_command() {
+    let shared = "{'struct':'DoIt','data':{'a':'int'}}
+         {'command':'do-it','data':'DoIt','allow-oob':true}";
+    let apart = "{'struct':'DoIt','data':{'a':'int'}}
+         {'command':'do-it','data':{'a':'int','*force':'bool'}}";
+    for (older, newer) in [(shared, apart), (apart, shared)] {
+        let registry =
+            registry(&[("v9.0.0", older), ("v9.1.0", newer)]).unwrap();
+        let structure = |name: &str| match &registry.types[name] {
+            UnifiedType::Struct(value) => value,
+            UnifiedType::Enum(_) => panic!("{name} is a struct"),
+        };
+        let command = structure("DoItCommand");
+        let attributes = &command.ir.meta.attributes;
+        assert!(attributes.contains(&Attribute::new("command")));
+        assert!(attributes.contains(&Attribute::with_value("name", "do-it")));
+        assert_eq!(
+            (command.versions.since, command.versions.until),
+            ((9, 0, 0), None)
+        );
+        assert_eq!(field_names(&command.ir), ["a", "force"]);
+        // Each release keeps its own arguments and flags.
+        let force = &command.field_versions["force"];
+        let oob = &command.attr_versions["allow_oob"];
+        if older == shared {
+            assert_eq!((force.since, force.until), ((9, 1, 0), None));
+            assert_eq!((oob.since, oob.until), ((9, 0, 0), Some((9, 1, 0))));
+        } else {
+            assert_eq!(
+                (force.since, force.until),
+                ((9, 0, 0), Some((9, 1, 0)))
+            );
+            assert_eq!((oob.since, oob.until), ((9, 1, 0), None));
+        }
+        let data = structure("DoIt");
+        assert_eq!(data.ir.meta.attributes, [], "the struct is no command");
+        assert_eq!(field_names(&data.ir), ["a"]);
+        assert_eq!(
+            registry
+                .types
+                .values()
+                .filter(|value| matches!(value, UnifiedType::Struct(value)
+                    if value.ir.meta.attributes.contains(&Attribute::new("command"))))
+                .count(),
+            1
+        );
+    }
+}
+
+/// The struct is one struct under the spelling of each release, so a
+/// command that names it under one spelling only shares none of it.
+#[test]
+fn a_respelled_argument_struct_is_shared_over_its_whole_lifetime_only() {
+    let shared = |name: &str| {
+        format!(
+            "{{'struct':'{name}','data':{{'a':'int'}}}}
+             {{'command':'do-it','data':'{name}'}}"
+        )
+    };
+    let apart = |name: &str| {
+        format!(
+            "{{'struct':'{name}','data':{{'a':'int'}}}}
+             {{'command':'do-it','data':{{'a':'int','*force':'bool'}}}}"
+        )
+    };
+    let commands = |registry: &UnifiedRegistry| -> Vec<String> {
+        registry
+            .types
+            .iter()
+            .filter(|(_, value)| matches!(value, UnifiedType::Struct(value)
+                if value.ir.meta.attributes.contains(&Attribute::new("command"))))
+            .map(|(name, _)| name.clone())
+            .collect()
+    };
+    for (older, newer) in
+        [(shared("DoIT"), apart("DoIt")), (apart("DoIT"), shared("DoIt"))]
+    {
+        let registry =
+            registry(&[("v9.0.0", &older), ("v9.1.0", &newer)]).unwrap();
+        assert_eq!(commands(&registry), ["DoItCommand"], "{older}");
+        let UnifiedType::Struct(command) = &registry.types["DoItCommand"]
+        else {
+            panic!("DoItCommand is a struct");
+        };
+        assert!(
+            command
+                .ir
+                .meta
+                .attributes
+                .contains(&Attribute::with_value("name", "do-it"))
+        );
+        assert_eq!(
+            (command.versions.since, command.versions.until),
+            ((9, 0, 0), None)
+        );
+        assert_eq!(field_names(&command.ir), ["a", "force"]);
+        let UnifiedType::Struct(data) = &registry.types["DoIt"] else {
+            panic!("DoIt is a struct");
+        };
+        assert_eq!(
+            (data.versions.since, data.versions.until),
+            ((9, 0, 0), None)
+        );
+        assert_eq!(field_names(&data.ir), ["a"]);
+    }
+    // Named under the spelling of each release, it stays the command.
+    let registry =
+        registry(&[("v9.0.0", &shared("DoIT")), ("v9.1.0", &shared("DoIt"))])
+            .unwrap();
+    assert_eq!(commands(&registry), ["DoIt"]);
+}
+
+/// A second command of the same Rust name, which never names the struct,
+/// leaves the first one its struct, also after the struct is gone.
+#[test]
+fn a_same_named_command_leaves_the_sharing_command_its_struct() {
+    let registry = registry(&[
+        (
+            "v9.0.0",
+            "{'struct':'Request1','data':{'a':'int'}}
+             {'command':'request-1','data':'Request1'}
+             {'command':'request1','data':{'b':'str'}}",
+        ),
+        (
+            "v9.1.0",
+            "{'command':'request-1','data':{'a':'int','*force':'bool'}}
+             {'command':'request1','data':{'b':'str'}}",
+        ),
+    ])
+    .unwrap();
+    for (name, wire, fields) in [
+        ("Request1", "request-1", &["a", "force"][..]),
+        ("Request1Command", "request1", &["b"][..]),
+    ] {
+        let UnifiedType::Struct(command) = &registry.types[name] else {
+            panic!("{name} is a struct");
+        };
+        let attributes = &command.ir.meta.attributes;
+        assert!(attributes.contains(&Attribute::new("command")), "{name}");
+        assert!(
+            attributes.contains(&Attribute::with_value("name", wire)),
+            "{name}"
+        );
+        assert_eq!(
+            (command.versions.since, command.versions.until),
+            ((9, 0, 0), None),
+            "{name}"
+        );
+        assert_eq!(field_names(&command.ir), fields, "{name}");
+    }
+}
+
 #[test]
 fn unparsable_and_unlowerable_schemas_are_refused() {
     let error = schema_error("v11.1.3", "{ 'struct': 'Broken'");

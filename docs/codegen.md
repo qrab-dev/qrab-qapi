@@ -464,7 +464,11 @@ A type that a release renames without changing its Rust name, such as
 newest release's spelling.
 
 Commands sharing a Rust name with their referenced argument struct retain the
-existing merged representation, including the exact command wire name. A
+existing merged representation, including the exact command wire name, where
+the command names the struct in every release that declares it. A command
+that the struct outlives, or that has other arguments in one of those
+releases, is a type of its own with a `Command` suffix over its whole
+lifetime, and the struct is data alone. A
 command colliding with a distinct response type gets a `Command` suffix: the
 QGA command `guest-file-read` is `GuestFileReadCommand` in `commands.rs`,
 which returns `GuestFileRead` of `mod.rs`. The same distinction applies to
