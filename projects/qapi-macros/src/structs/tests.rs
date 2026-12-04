@@ -1042,24 +1042,39 @@ fn unscoped_decoding_takes_the_discriminator_of_the_newest_release() {
 
 #[test]
 fn a_union_without_a_base_moves_the_object_into_its_branch() {
-    // The members are copied out and the branch takes the map itself: no
-    // copy of the whole object, which can hold a peer's unknown members.
+    // The members take their values out of the map and the branch takes
+    // the map itself, with what they left and what they kept for it: no
+    // copy of the object, which can hold a peer's unknown members.
     let (_, rest) = expanded(
         "",
         "pub struct S { #[qapi(discriminator)] kind: Kind, #[qapi(flatten, union)] u: Option<Branch> }",
     );
     assert!(
-        rest.contains(":: core :: mem :: take (& mut __qapi_map)"),
+        rest.contains(
+            ":: qapi :: __private :: take_member (& mut __qapi_map , & mut __qapi_kept , \"kind\" , false || true , & __qapi_flat_takes ,)"
+        ),
+        "{rest}"
+    );
+    assert!(
+        rest.contains(
+            "let mut __qapi_object = :: core :: mem :: take (& mut __qapi_map) ; :: core :: iter :: Extend :: extend (& mut __qapi_object , __qapi_kept) ;"
+        ),
         "{rest}"
     );
     assert!(!rest.contains("Clone :: clone (& __qapi_map)"), "{rest}");
     assert!(!rest.contains("Clone :: clone (& __qapi_payload)"), "{rest}");
-    // A flattened base reads the map after the members leave it, so the
-    // payload is still a copy taken first.
+    // A flattened base reads the map after the branch, so the payload is
+    // a copy of what the members left.
     let (_, rest) = expanded(
         "",
         "pub struct S { #[qapi(flatten)] base: Base, #[qapi(discriminator)] kind: Kind, #[qapi(flatten, union)] u: Option<Branch> }",
     );
-    assert!(rest.contains("Clone :: clone (& __qapi_map)"), "{rest}");
+    assert!(
+        rest.contains(
+            "let mut __qapi_object = :: core :: clone :: Clone :: clone (& __qapi_map) ; :: core :: iter :: Extend :: extend (& mut __qapi_object , __qapi_kept) ;"
+        ),
+        "{rest}"
+    );
+    assert!(!rest.contains("mem :: take"), "{rest}");
     assert!(!rest.contains("Clone :: clone (& __qapi_payload)"), "{rest}");
 }

@@ -42,7 +42,8 @@ pub mod __private {
     pub use crate::{
         key::Key,
         members::{
-            KnowsAll, KnowsSome, Probe, QapiMembers, deserialize_object,
+            KnowsAll, KnowsSome, Probe, QapiMembers, Takes, deserialize_object,
+            take_member,
         },
     };
     pub use qapi_core::{Bounded, unavailable_error, unavailable_type_message};

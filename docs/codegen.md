@@ -756,6 +756,32 @@ inspection uses the newest shape and does not fall back to an obsolete
 permissive shape after a decoding error. String enum decoding selects the
 active representation of a shared wire tag.
 
+A wire name that a release moved between a type's own members and a flattened
+field, a union branch or a base, has a field in each place: QEMU 9.1 moved
+`handle` and `policy` of `SevInfo` into its `sev` branch, and 2.8 moved `aio`
+of `BlockdevOptions` into the branches of its file drivers. Decoding reads an
+object as the scoped peer's release, or unscoped as the newest, and gives
+such a member to the field of that release, so that the value serializes
+again for the same peer. The type's own field takes a member of that release
+and leaves any other to the flattened field that has it, which for a union
+is the branch that the object's discriminator selects. Where no flattened
+field has the member, the type's own field keeps it, as it keeps a member
+outside its lifetime, and a recorded reply of another release is still read
+in full. The free-form `arguments` of a `gen: false` command hold each
+argument that the peer's release does not declare, such as `bus` of
+`device_add` for a 2.8 peer. A union reads its discriminator first, and its
+branch decodes the members that the union's own fields leave.
+
+A flattened type that the macro did not expand does not name its members, so
+it decodes what it did before: a branch type that implements `QapiFlatUnion`
+itself, or a payload inside a branch enum, the whole object, and a base the
+members that are not the struct's own, while the struct's fields keep theirs.
+Of the maps, only one of JSON values is free-form. A name that decoding
+selects in two of these fields at once, the struct's own and its branch's or
+two flattened fields', decodes into both as before; a QAPI schema has no
+such name in one release. A free-form map beside a union also holds the
+members of the union's branch.
+
 A field that is set is serialized only within its lifetime: outside it,
 serialization fails with `EncodeError::Unavailable` instead of discarding the
 value, as it does for the inactive representation of a shared wire name, which

@@ -494,27 +494,62 @@ impl EnumExpansion<'_> {
     }
 
     /// The wire names a union branch enum decodes from an object, for the
-    /// flattened struct that holds it: each branch's.
+    /// flattened struct that holds it: each branch's. It takes what the
+    /// branch takes that decoding selects for the object's wire tag, or
+    /// without a tag the most that a branch which decoding selects takes.
     fn members_impl(&mut self) -> TokenStream2 {
         let name = self.name;
         let wire = self.names.ident("wire");
-        let branches =
+        let branch = self.names.ident("branch");
+        let object = self.names.ident("object");
+        let tag = self.names.ident("tag");
+        let payloads = || {
             self.variants.iter().filter_map(|variant| match &variant.kind {
-                VariantKind::Tuple(ty) => Some(quote! {
-                    || {
+                VariantKind::Tuple(ty) => Some((variant, ty)),
+                VariantKind::Unit => None,
+            })
+        };
+        let knows = payloads().map(|(_, ty)| {
+            quote! {
+                || {
+                    #[allow(unused_imports)]
+                    use ::qapi::__private::{KnowsAll as _, KnowsSome as _};
+                    #[allow(clippy::needless_borrow)]
+                    (&::qapi::__private::Probe::<#ty>::NEW).knows(#wire)
+                }
+            }
+        });
+        let takes = payloads()
+            .map(|(variant, ty)| {
+                let variant_tag = variant.wire();
+                let selected = self.selected(variant);
+                quote! {
+                    if #branch.is_none_or(|#tag| #tag == #variant_tag) && #selected {
                         #[allow(unused_imports)]
                         use ::qapi::__private::{KnowsAll as _, KnowsSome as _};
                         #[allow(clippy::needless_borrow)]
-                        (&::qapi::__private::Probe::<#ty>::NEW).knows(#wire)
+                        (&::qapi::__private::Probe::<#ty>::NEW).takes(#wire, ::core::option::Option::None, #object)
+                    } else {
+                        ::qapi::__private::Takes::Nothing
                     }
-                }),
-                VariantKind::Unit => None,
-            });
+                }
+            })
+            .reduce(|strongest, takes| {
+                quote! { ::core::cmp::Ord::max(#strongest, #takes) }
+            })
+            .unwrap_or_else(|| quote! { ::qapi::__private::Takes::Nothing });
         quote! {
             #[allow(deprecated)]
             impl ::qapi::__private::QapiMembers for #name {
                 fn knows(#wire: &str) -> bool {
-                    false #(#branches)*
+                    false #(#knows)*
+                }
+                fn takes(
+                    #wire: &str,
+                    #branch: ::core::option::Option<&str>,
+                    #object: &::qapi::__private::serde_json::Map<::std::string::String, ::qapi::__private::serde_json::Value>,
+                ) -> ::qapi::__private::Takes {
+                    #takes
                 }
             }
         }

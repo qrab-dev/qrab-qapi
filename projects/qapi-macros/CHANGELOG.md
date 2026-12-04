@@ -5,6 +5,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the version numbers follow the policy in the repository's
 `docs/versioning.md`.
 
+## Unreleased
+
+- A member that a release moved between a type's own members and a
+  flattened field, a union branch or a base, decodes into the field of
+  the release that decoding reads the object as: the scoped peer's, or
+  unscoped the newest. The type's own field takes a member of that
+  release and leaves any other to the flattened field that has it. The
+  type's own field took the member in every release, a branch took it
+  as well and a base never, so the value failed to serialize for the
+  same peer, which has the member in one place. Where no flattened
+  field has the member, the type's own field keeps it as before.
+- A flattened map of JSON values, a `serde_json::Map` or a `BTreeMap`
+  or `HashMap` of `String` to `serde_json::Value`, holds each member
+  that the type's own fields leave: also one that the type declares
+  for another release only. As the payload of a union branch enum it
+  no longer holds the union's own members.
+- A union's branch decodes the members that the union's own fields
+  leave, and no longer the whole object. A type that the macro did not
+  expand decodes what it did: a branch type with its own
+  `QapiFlatUnion`, or a payload inside a branch enum, the whole
+  object, and a base the members that are not the struct's own.
+- A union reads its discriminator before its members decode, so an
+  object with a bad discriminator and another bad member reports the
+  discriminator.
+- The expansion asks the flattened types through `takes`, `Takes` and
+  `take_member`, new items of `qrab-qapi`'s hidden `__private` module.
+
 ## 0.2.0
 
 A new minor because `qrab-qapi` 0.2.1 adopts it: the expansion uses

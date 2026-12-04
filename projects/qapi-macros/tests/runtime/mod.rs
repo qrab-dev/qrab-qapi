@@ -15,7 +15,8 @@ mod members;
 pub mod __private {
     #[allow(unused_imports, reason = "only flattened structs use them")]
     pub use super::members::{
-        KnowsAll, KnowsSome, Probe, QapiMembers, deserialize_object,
+        KnowsAll, KnowsSome, Probe, QapiMembers, Takes, deserialize_object,
+        take_member,
     };
     pub use serde;
     pub use serde_json;

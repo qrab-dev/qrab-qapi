@@ -551,6 +551,77 @@ impl StructExpansion<'_> {
         groups
     }
 
+    /// Whether a member is one of the release that decoding reads the
+    /// object as: the scoped version, or unscoped the newest. It is always
+    /// one without a lifetime.
+    pub(crate) fn member_current(&self, field: &FieldInfo) -> TokenStream2 {
+        if !field.is_gated() {
+            return quote! { true };
+        }
+        let latest = field.attrs.until.is_none();
+        decoding_selects(quote! { #latest }, field.active())
+    }
+
+    /// Whether a member with the wire name is one of the release that
+    /// decoding reads the object as.
+    pub(crate) fn wire_current(&self, wire: &str) -> TokenStream2 {
+        let current = self
+            .members()
+            .filter(|field| field.wire() == wire)
+            .map(|field| self.member_current(field));
+        quote! { (false #(|| #current)*) }
+    }
+
+    /// How the flattened `field` holds the member `wire` of `object`, as
+    /// a `Takes`: what its type answers, where decoding selects the field.
+    /// `branch` is the wire tag of the union's branch, an `Option<&str>`:
+    /// without one no branch is decoded, which takes nothing. A historical
+    /// simple union takes `data`, which holds its branch.
+    pub(crate) fn flattened_takes(
+        &self,
+        field: &FieldInfo,
+        wire: &syn::Ident,
+        branch: &TokenStream2,
+        object: &syn::Ident,
+    ) -> TokenStream2 {
+        let ty = &field.ty;
+        let nothing = quote! { ::qapi::__private::Takes::Nothing };
+        let probe = |branch: TokenStream2| {
+            quote! { {
+                #[allow(unused_imports)]
+                use ::qapi::__private::{KnowsAll as _, KnowsSome as _};
+                #[allow(clippy::needless_borrow)]
+                (&::qapi::__private::Probe::<#ty>::NEW).takes(#wire, #branch, #object)
+            } }
+        };
+        let takes = if field.attrs.union_field.is_none() {
+            probe(quote! { ::core::option::Option::None })
+        } else {
+            let takes = probe(quote! { #branch });
+            let takes = quote! {
+                (if ::core::option::Option::is_some(&#branch) { #takes } else { #nothing })
+            };
+            if self.ta.simple_union.is_empty() {
+                takes
+            } else {
+                let simple = self.simple_union_layout(true);
+                quote! {
+                    (if #simple {
+                        if #wire == "data" { ::qapi::__private::Takes::Member } else { #nothing }
+                    } else {
+                        #takes
+                    })
+                }
+            }
+        };
+        match self.flattened_selected(field) {
+            Some(selected) => {
+                quote! { (if #selected { #takes } else { #nothing }) }
+            }
+            None => takes,
+        }
+    }
+
     /// Whether decoding takes a gated flattened field: in a scope, where it
     /// is active, and unscoped, unless it was removed.
     pub(crate) fn flattened_selected(

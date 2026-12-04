@@ -6,6 +6,32 @@ the version numbers follow the policy in the repository's
 `docs/versioning.md`. Each entry names the QEMU baseline, the newest QEMU
 release that its types are generated from.
 
+## Unreleased
+
+The generated sources are unchanged.
+
+- A member that QEMU moved between a union's own members and its
+  branches decodes into one of the two fields: the one that has it in
+  the scoped peer's release, or unscoped in the newest. It decoded into
+  both, and the value could then not be serialized for that peer:
+  `blockdev-add` arguments with `aio`, decoded as a current peer sends
+  them, failed with `EncodeError::Unavailable` for
+  `BlockdevOptions.aio`. The types this fixes are `BlockdevOptions`
+  (`aio`, its own member until 2.8, then of the file drivers'
+  branches), `CpuInfo` (`pc`, `nip`, `npc` and `PC`, its own until 2.6,
+  then of the branches), `SchemaInfo` (`features`, of the object and
+  command branches until 5.0, then its own) and `SevInfo` (`handle` and
+  `policy`, its own until 9.1, then of the `sev` branch). A value
+  outside its lifetime that no branch has, as in a recorded reply of
+  another release, stays in the type's own field.
+- `device_add` decoded for a 2.8 peer keeps `bus` in `arguments`: 2.8
+  does not declare it, and the `bus` field starts at 2.9.
+- An object whose discriminator and another member are both invalid is
+  refused with the discriminator's error, where it was refused with
+  the other member's.
+- Requires the `qrab-qapi-macros` release whose expansion does the
+  above.
+
 ## 0.2.1
 
 QEMU baseline: 11.1.4. The generated sources are unchanged.

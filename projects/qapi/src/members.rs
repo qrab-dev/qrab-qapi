@@ -7,24 +7,73 @@ use serde_json::{Map, Value};
 use std::fmt;
 
 /// The wire names a type decodes from a JSON object. The `qapi` macro
-/// implements it for every struct and enum it expands; a union branch enum
-/// knows the members of each of its branches. A type without it, such as a
-/// free-form map or a handwritten payload, keeps every member: the
-/// expansion asks through [`Probe`], which falls back to [`KnowsAll`].
+/// implements it for every struct that it expands and for the enums of
+/// union branches, which know the members of each of their branches. A
+/// type without it, such as a payload written by hand, keeps every member:
+/// the expansion asks through [`Probe`], which falls back to [`KnowsAll`].
+///
+/// One wire name can have several representations in the history of a
+/// type: QEMU 9.1 moved `handle` from the members of `SevInfo` into a
+/// branch of its union. `takes` says how the type holds the member `wire`
+/// of `object`, the object that a struct decodes its flattened fields
+/// from, so that the struct's own field leaves the member to a flattened
+/// field that has it in the release that decoding reads the object as
+/// ([`take_member`]). A union branch enum answers for the branch whose
+/// wire tag is `branch`, and a struct with a union for the branch that
+/// `object` selects.
 #[doc(hidden)]
 pub trait QapiMembers {
     fn knows(wire: &str) -> bool;
+    fn takes(
+        wire: &str,
+        branch: Option<&str>,
+        object: &Map<String, Value>,
+    ) -> Takes;
+}
+
+/// How a type holds a member of the object that it decodes, the strongest
+/// claim last.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Takes {
+    /// Not at all: it has no member of the name in the release that
+    /// decoding reads the object as, the scoped version or unscoped the
+    /// newest release.
+    Nothing,
+    /// Not known: a type written by hand does not name its members.
+    Unknown,
+    /// With every member that the struct's own fields leave: a free-form
+    /// map of JSON values.
+    Rest,
+    /// As a member of that release.
+    Member,
 }
 
 impl<T: QapiMembers + ?Sized> QapiMembers for Box<T> {
     fn knows(wire: &str) -> bool {
         T::knows(wire)
     }
+
+    fn takes(
+        wire: &str,
+        branch: Option<&str>,
+        object: &Map<String, Value>,
+    ) -> Takes {
+        T::takes(wire, branch, object)
+    }
 }
 
 impl<T: QapiMembers> QapiMembers for Option<T> {
     fn knows(wire: &str) -> bool {
         T::knows(wire)
+    }
+
+    fn takes(
+        wire: &str,
+        branch: Option<&str>,
+        object: &Map<String, Value>,
+    ) -> Takes {
+        T::takes(wire, branch, object)
     }
 }
 
@@ -36,15 +85,52 @@ macro_rules! no_members {
             fn knows(_: &str) -> bool {
                 false
             }
+
+            fn takes(
+                _: &str,
+                _: Option<&str>,
+                _: &Map<String, Value>,
+            ) -> Takes {
+                Takes::Nothing
+            }
         })*
     };
 }
 no_members!(bool, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, String);
 
+/// Free-form maps, such as the `arguments` of a `gen: false` command, hold
+/// every member that the struct's own fields leave. Only a map of JSON
+/// values does, which holds a member of any type: a map of another type
+/// is a type written by hand, which keeps what it had.
+macro_rules! free_form {
+    ($(($($generics:tt)*) $ty:ty),*) => {
+        $(impl<$($generics)*> QapiMembers for $ty {
+            fn knows(_: &str) -> bool {
+                true
+            }
+
+            fn takes(
+                _: &str,
+                _: Option<&str>,
+                _: &Map<String, Value>,
+            ) -> Takes {
+                Takes::Rest
+            }
+        })*
+    };
+}
+free_form!(
+    () Map<String, Value>,
+    () std::collections::BTreeMap<String, Value>,
+    (S) std::collections::HashMap<String, Value, S>
+);
+
 /// Asks whether `T` knows a wire name, at a call site where `T` is a
 /// concrete type: `(&Probe::<T>::NEW).knows(wire)` with [`KnowsSome`] and
 /// [`KnowsAll`] in scope takes `T`'s [`QapiMembers`] when it has one, and
-/// otherwise keeps every member. The receiver's type, `&Probe<T>`, is the
+/// otherwise keeps every member; `takes` asks the same way, and a type
+/// without [`QapiMembers`] answers [`Takes::Unknown`]. The receiver's
+/// type, `&Probe<T>`, is the
 /// `&self` of [`KnowsSome`]'s impl for `Probe<T>`, which method resolution
 /// tries first and which applies when `T: QapiMembers`; [`KnowsAll`]'s
 /// impl for `&Probe<T>` takes `&&Probe<T>`, which resolution reaches only
@@ -62,11 +148,26 @@ impl<T: ?Sized> Probe<T> {
 #[doc(hidden)]
 pub trait KnowsSome {
     fn knows(&self, wire: &str) -> bool;
+    fn takes(
+        &self,
+        wire: &str,
+        branch: Option<&str>,
+        object: &Map<String, Value>,
+    ) -> Takes;
 }
 
 impl<T: QapiMembers + ?Sized> KnowsSome for Probe<T> {
     fn knows(&self, wire: &str) -> bool {
         T::knows(wire)
+    }
+
+    fn takes(
+        &self,
+        wire: &str,
+        branch: Option<&str>,
+        object: &Map<String, Value>,
+    ) -> Takes {
+        T::takes(wire, branch, object)
     }
 }
 
@@ -75,9 +176,62 @@ pub trait KnowsAll {
     fn knows(&self, _wire: &str) -> bool {
         true
     }
+
+    fn takes(
+        &self,
+        _wire: &str,
+        _branch: Option<&str>,
+        _object: &Map<String, Value>,
+    ) -> Takes {
+        Takes::Unknown
+    }
 }
 
 impl<T: ?Sized> KnowsAll for &Probe<T> {}
+
+/// How the flattened bases of a struct, and the branch of its union, hold
+/// a member of an object.
+type FlattenedTakes<'a> =
+    dyn Fn(&str, &Map<String, Value>) -> (Takes, Takes) + 'a;
+
+/// The value of the member `wire` of `object` for the struct's own field
+/// of that name, where the field decodes it. `selected` says whether the
+/// field is one of the release that decoding reads the object as, and
+/// `takes` how the struct's flattened bases and the branch of its union
+/// hold the member.
+///
+/// Such a field decodes the member. A field of another release decodes
+/// it when no flattened field holds it as a member or as the rest, so
+/// that a recorded or newer reply stays readable; otherwise the member
+/// stays in `object`, which the flattened fields decode.
+///
+/// A member that the field decodes leaves `object`, so no base decodes
+/// it. The branch still does where it has a member of the name itself,
+/// which no release has beside the struct's, and where it was written
+/// by hand and so decodes the whole object: `kept` holds those members
+/// for the branch alone. Bases and branches saw the same before the
+/// fields left any member to them.
+#[doc(hidden)]
+pub fn take_member(
+    object: &mut Map<String, Value>,
+    kept: &mut Map<String, Value>,
+    wire: &str,
+    selected: bool,
+    takes: &FlattenedTakes<'_>,
+) -> Option<Value> {
+    if !object.contains_key(wire) {
+        return None;
+    }
+    let (bases, branch) = takes(wire, object);
+    if !selected && bases.max(branch) > Takes::Unknown {
+        return None;
+    }
+    let value = object.remove(wire)?;
+    if matches!(branch, Takes::Member | Takes::Unknown) {
+        kept.insert(wire.to_owned(), value.clone());
+    }
+    Some(value)
+}
 
 /// The members of the JSON object that `deserializer` holds that `knows`
 /// names, in a map; the others are skipped unparsed. Anything but an object
