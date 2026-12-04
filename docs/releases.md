@@ -73,20 +73,28 @@ git -c gpg.ssh.allowedSignersFile=<allowed signers> tag -v qrab-qapi-v0.1.1
 
 ## 4. Publish
 
+In the checkout of step 2, still on C:
+
 ```sh
 read -rs CARGO_REGISTRY_TOKEN && export CARGO_REGISTRY_TOKEN
-cargo publish --locked \
+cargo publish --locked --no-verify \
   -p qrab-qapi-core -p qrab-qapi-codegen -p qrab-qapi-macros -p qrab-qapi -p qrab-qapi-protocol
 unset CARGO_REGISTRY_TOKEN
 ```
 
 The token reaches Cargo through this shell's environment only, never on a
-command line or through `cargo login`. Cargo uploads the crates in
-dependency order and waits for each one to reach the index before the next
-that depends on it. A published version can be yanked but never replaced:
-if the command stops partway, fix the cause and run it again, naming every
-crate that is not published yet, so that none waits for another that the
-command leaves out.
+command line or through `cargo login`. Everything that Cargo runs has that
+environment too, and Cargo verifies a package by building it: the build
+scripts and procedural macros of the crates and of their dependencies
+would run with the token. `--no-verify` leaves that build out: the dry run
+of step 2 did it without a token. Run that dry run again after any change
+to the checkout.
+
+Cargo uploads the crates in dependency order and waits for each one to
+reach the index before the next that depends on it. A published version
+can be yanked but never replaced: if the command stops partway, fix the
+cause and run it again, naming every crate that is not published yet, so
+that none waits for another that the command leaves out.
 
 ## 5. Push the tags and check
 
