@@ -60,8 +60,13 @@ fn dependency(manifest: &Path, name: &str) -> String {
 /// resolves its dependencies from a copy of the workspace's `Cargo.lock`,
 /// offline, and builds under this test's target directory. Its root
 /// declares, before `main`, the `metadata_types` module that the generated
-/// metadata re-exports, a copy of qrab-qapi's.
+/// metadata re-exports, a copy of qrab-qapi's. The fixtures of one test
+/// binary run one at a time: they build to one path, which a second
+/// build would replace before the first one ran.
 pub fn run_fixture(workspace: &Path, fixture: &Path, main: &str) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard =
+        ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let manifest = format!(
         r#"[package]
 name = "qapi-generated-fixture"

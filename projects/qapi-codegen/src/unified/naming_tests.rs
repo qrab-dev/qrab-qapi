@@ -611,6 +611,72 @@ fn only_a_new_successor_the_same_as_its_predecessor_coalesces() {
     assert!(registry.coalesced.is_empty());
 }
 
+/// Each pair of a command's return types coalesces by itself, the earlier
+/// pair first: of three types that are the same throughout, the second
+/// returns from the first's release and the third from the second's. A
+/// type that differs keeps its own release.
+#[test]
+fn successive_coalescings_keep_the_order_of_the_return_types() {
+    let release = |name: &str, members: &str| {
+        format!(
+            "{{'struct':'{name}','data':{{{members}}}}} {{'command':'ping','returns':'{name}'}}"
+        )
+    };
+    let releases = [
+        ("v9.0.0", release("InfoA", "'a':'int'")),
+        ("v9.1.0", release("InfoB", "'a':'int'")),
+        ("v9.2.0", release("InfoC", "'a':'int'")),
+        ("v10.0.0", release("InfoD", "'a':'int','b':'str'")),
+    ];
+    let schemas: Vec<_> =
+        releases.iter().map(|(tag, text)| (*tag, text.as_str())).collect();
+    let returns = |name: &str, version| (version, name.to_owned());
+    let coalesced = |before: &str, after: &str, from| {
+        ("Ping".to_owned(), before.to_owned(), after.to_owned(), from)
+    };
+
+    let three = registry(&schemas[..3]).unwrap();
+    assert_eq!(
+        command(&three).returns_history,
+        [returns("InfoB", (9, 0, 0)), returns("InfoC", (9, 1, 0))]
+    );
+    let four = registry(&schemas).unwrap();
+    assert_eq!(
+        command(&four).returns_history,
+        [
+            returns("InfoB", (9, 0, 0)),
+            returns("InfoC", (9, 1, 0)),
+            returns("InfoD", (10, 0, 0)),
+        ]
+    );
+    for registry in [&three, &four] {
+        assert_eq!(
+            registry.coalesced,
+            [
+                coalesced("InfoA", "InfoB", (9, 0, 0)),
+                coalesced("InfoB", "InfoC", (9, 1, 0)),
+            ]
+        );
+        // Each type is in Rust from the release that returns it, and is
+        // the alias of the one that took its place.
+        let lifetime = |name: &str| match &registry.types[name] {
+            UnifiedType::Struct(value) => {
+                (value.rust_since, value.alias.clone())
+            }
+            UnifiedType::Enum(_) => panic!(),
+        };
+        assert_eq!(
+            lifetime("InfoA"),
+            (None, Some(((9, 0, 0), "InfoB".to_owned())))
+        );
+        assert_eq!(
+            lifetime("InfoB"),
+            (Some((9, 0, 0)), Some(((9, 1, 0), "InfoC".to_owned())))
+        );
+        assert_eq!(lifetime("InfoC"), (Some((9, 1, 0)), None));
+    }
+}
+
 /// A type that two coalescings would give two predecessors is an error.
 #[test]
 fn a_successor_of_two_predecessors_is_ambiguous() {

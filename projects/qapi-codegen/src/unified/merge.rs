@@ -1131,15 +1131,27 @@ fn same_on_the_wire(
 ///
 /// A type that two coalescings would move or alias in two ways is a
 /// [`RegistryError::CoalesceAmbiguous`].
+///
+/// Each pair of a command's return types coalesces by itself, the earlier
+/// pair first: of `A`, `B` and `C` that are the same throughout, `B`
+/// returns from `a` and `C` from `b`.
 pub(super) fn coalesce_returns(
     registry: &mut UnifiedRegistry,
     protocol: &'static str,
 ) -> Result<(), RegistryError> {
+    /// `successor`, the entry `index` of `command`'s return types as the
+    /// merge left them, returns from `from` in place of `predecessor`.
+    struct Coalescing {
+        command: String,
+        index: usize,
+        predecessor: String,
+        successor: String,
+        from: Version,
+    }
     let mut releases = registry.versions.clone();
     releases.sort();
     releases.dedup();
-    // (command, index of B's entry, A, B, r)
-    let mut plans: Vec<(String, usize, String, String, Version)> = Vec::new();
+    let mut plans: Vec<Coalescing> = Vec::new();
     for (key, value) in &registry.types {
         let UnifiedType::Struct(command) = value else {
             continue;
@@ -1196,44 +1208,56 @@ pub(super) fn coalesce_returns(
                 from = *release;
             }
             if from < *b {
-                plans.push((
-                    key.clone(),
-                    index + 1,
-                    before.to_owned(),
-                    after.to_owned(),
+                plans.push(Coalescing {
+                    command: key.clone(),
+                    index: index + 1,
+                    predecessor: before.to_owned(),
+                    successor: after.to_owned(),
                     from,
-                ));
+                });
             }
         }
     }
-    let describe = |(_, _, before, after, from): &(
-        String,
-        usize,
-        String,
-        String,
-        Version,
-    )| {
-        format!("{before} -> {after} from {}", version_str(*from))
+    let describe = |plan: &Coalescing| {
+        format!(
+            "{} -> {} from {}",
+            plan.predecessor,
+            plan.successor,
+            version_str(plan.from)
+        )
     };
     for (index, plan) in plans.iter().enumerate() {
         for other in &plans[..index] {
-            let (moves, aliases) = (plan.3 == other.3, plan.2 == other.2);
+            let moves = plan.successor == other.successor;
+            let aliases = plan.predecessor == other.predecessor;
             if (moves || aliases)
-                && (&plan.2, &plan.3, plan.4) != (&other.2, &other.3, other.4)
+                && (&plan.predecessor, &plan.successor, plan.from)
+                    != (&other.predecessor, &other.successor, other.from)
             {
                 return Err(RegistryError::CoalesceAmbiguous {
                     protocol,
-                    name: if moves { plan.3.clone() } else { plan.2.clone() },
+                    name: if moves {
+                        plan.successor.clone()
+                    } else {
+                        plan.predecessor.clone()
+                    },
                     first: describe(other),
                     second: describe(plan),
                 });
             }
         }
     }
-    for (command, index, before, after, from) in plans {
+    // The plans of a command follow the order of its return types, and
+    // one that is applied takes entries away before those of the later
+    // plans: as many as `removed` counts for the command.
+    let mut removed = BTreeMap::<String, usize>::new();
+    for Coalescing { command, index, predecessor, successor, from } in plans {
         if let Some(UnifiedType::Struct(value)) =
             registry.types.get_mut(&command)
         {
+            let removed = removed.entry(command.clone()).or_default();
+            let index = index - *removed;
+            let entries = value.returns_history.len();
             value.returns_history[index].0 = from;
             if value.returns_history[index - 1].0 == from {
                 value.returns_history.remove(index - 1);
@@ -1241,17 +1265,19 @@ pub(super) fn coalesce_returns(
             value
                 .returns_history
                 .dedup_by(|later, earlier| later.1 == earlier.1);
+            *removed += entries - value.returns_history.len();
         }
-        if let Some(UnifiedType::Struct(value)) = registry.types.get_mut(&after)
+        if let Some(UnifiedType::Struct(value)) =
+            registry.types.get_mut(&successor)
         {
             value.rust_since = Some(from);
         }
         if let Some(UnifiedType::Struct(value)) =
-            registry.types.get_mut(&before)
+            registry.types.get_mut(&predecessor)
         {
-            value.alias = Some((from, after.clone()));
+            value.alias = Some((from, successor.clone()));
         }
-        registry.coalesced.push((command, before, after, from));
+        registry.coalesced.push((command, predecessor, successor, from));
     }
     Ok(())
 }

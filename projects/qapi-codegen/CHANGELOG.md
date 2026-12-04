@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the version numbers follow the policy in the repository's
 `docs/versioning.md`.
 
+## Unreleased
+
+The output for the pinned QEMU releases is unchanged.
+
+- A command whose return type is renamed in two or more releases, each
+  new type the same on the wire as the one before, keeps its return
+  types in order, each from the release that the one before it starts
+  in. The second coalescing used a position that the first had made
+  stale: the generator panicked with an index out of bounds, or wrote a
+  return type with the release of another.
+
 ## 0.2.0
 
 - The embedded `qemu-versions.lock` pins QEMU 10.0.16 and 11.1.4, the new

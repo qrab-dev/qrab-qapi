@@ -484,7 +484,10 @@ lifetime starts, from the earliest release from which the predecessor is
 the same as the new type in its first release, while its metadata keeps
 QAPI's release. The predecessor takes
 `alias(added = "...", value = "...")`, and its documentation says from which
-release it is the same on the wire as the new type. A type that two coalescings would move or alias in two ways is
+release it is the same on the wire as the new type. Renames in successive
+releases coalesce pair by pair: of `A`, `B` and `C` that are the same
+throughout, `B` returns from the release that has `A` first and `C` from
+the one that has `B` first. A type that two coalescings would move or alias in two ways is
 `RegistryError::CoalesceAmbiguous`.
 
 The changes are pinned by a test: `device-list-properties`
