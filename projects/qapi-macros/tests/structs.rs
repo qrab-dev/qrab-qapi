@@ -163,6 +163,25 @@ fn deprecated_members_that_are_set_warn_once_from_their_deprecation() {
 }
 
 #[test]
+fn a_deprecation_warning_that_cannot_be_written_is_dropped() {
+    if child::is_child() {
+        child::wait_for_parent();
+        let mut info = image();
+        info.dep = Some("d".into());
+        // The first warns, into a pipe that nothing reads, and the
+        // second finds the warning given.
+        for _ in 0..2 {
+            assert_eq!(encode((9, 2, 0), &info).unwrap()["dep"], json!("d"));
+        }
+        return;
+    }
+    let (passed, output) = child::passes_without_stderr(
+        "a_deprecation_warning_that_cannot_be_written_is_dropped",
+    );
+    assert!(passed, "{output}");
+}
+
+#[test]
 fn decoding_ignores_unknown_members_and_requires_the_others() {
     let info: ImageInfo = decode(
         Some((10, 2, 0)),

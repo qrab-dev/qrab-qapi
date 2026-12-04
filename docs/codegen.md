@@ -801,7 +801,8 @@ code for older peers keeps compiling. A new "removed in QEMU X" mark makes
 the next `qrab-qapi` release a breaking one
 ([versioning.md](versioning.md#the-bump-rule)). A deprecation that QEMU later dropped
 marks nothing; each deprecation still warns once at run time when a value is
-serialized for a release it covers. The command constants, the documentation of
+serialized for a release it covers: a line on standard error, which is
+dropped when it cannot be written. The command constants, the documentation of
 unstable types and unscoped decoding describe the newest pinned release.
 
 Serde macro expansions allocate helper names against user fields, referenced

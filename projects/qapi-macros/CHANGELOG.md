@@ -31,6 +31,13 @@ and the version numbers follow the policy in the repository's
   discriminator.
 - The expansion asks the flattened types through `takes`, `Takes` and
   `take_member`, new items of `qrab-qapi`'s hidden `__private` module.
+- The run-time deprecation warning is written to standard error without
+  `eprintln!`, and dropped when it cannot be written. Where standard
+  error is a pipe that nothing reads, or a file on a full disk, it
+  panicked inside the serializer: on the first value with the
+  deprecated item and, the `Once` poisoned, on each one after it. The
+  warning is now a write to the process's standard error itself, which
+  the test harness's output capture does not hold.
 
 ## 0.2.0
 

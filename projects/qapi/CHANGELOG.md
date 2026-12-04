@@ -29,6 +29,11 @@ The generated sources are unchanged.
 - An object whose discriminator and another member are both invalid is
   refused with the discriminator's error, where it was refused with
   the other member's.
+- A deprecation warning that cannot be written to standard error, a
+  pipe that nothing reads or a file on a full disk, is dropped. It
+  panicked inside the serializer, for every value with the deprecated
+  item from then on. The line goes to the process's standard error
+  itself, so a test harness that captures output no longer holds it.
 - Requires the `qrab-qapi-macros` release whose expansion does the
   above.
 

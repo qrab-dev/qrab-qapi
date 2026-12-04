@@ -249,26 +249,27 @@ pub(crate) fn type_deserialization_guard(
         .unwrap_or_default()
 }
 
-/// Once-guarded run-time warnings, one per deprecation, that `name`, the
-/// Rust path of a type or member, is in use with a peer whose release
-/// deprecates it; nothing for an item without deprecations.
+/// Run-time warnings on standard error, one per deprecation and each once
+/// in a process, that `name`, the Rust path of a type or member, is in use
+/// with a peer whose release deprecates it; nothing for an item without
+/// deprecations. A warning that cannot be written is dropped: the
+/// serializer must not fail, as `eprintln!` would by a panic, because
+/// standard error is a pipe that nothing reads or a file on a full disk.
 pub(crate) fn deprecation_warning(
     name: &str,
     deprecated: &[Deprecation],
 ) -> TokenStream2 {
     let warnings = deprecated.iter().map(|run| {
-        let msg = format!(
-            "qapi warning: {name} is deprecated since QEMU {}",
+        let line = format!(
+            "qapi warning: {name} is deprecated since QEMU {}\n",
             run.added
         );
         let active = active_check(Some(run.added), run.removed);
         quote! {
             {
-                static __QAPI_DEP_WARNED: ::std::sync::Once = ::std::sync::Once::new();
-                if #active {
-                    __QAPI_DEP_WARNED.call_once(|| {
-                        ::std::eprintln!(#msg);
-                    });
+                static __QAPI_DEP_WARNED: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);
+                if #active && !__QAPI_DEP_WARNED.swap(true, ::core::sync::atomic::Ordering::Relaxed) {
+                    let _ = ::std::io::Write::write_all(&mut ::std::io::stderr(), #line.as_bytes());
                 }
             }
         }
