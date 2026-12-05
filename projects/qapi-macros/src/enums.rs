@@ -252,7 +252,11 @@ impl EnumExpansion<'_> {
                 [#wire_var, #selected_var] => ::std::format!("expected `{}` or `{}`", #wire_var, #selected_var),
                 _ => ::std::format!("expected one of `{}`", #expected_var.join("`, `")),
             };
-            ::core::result::Result::Err(::qapi::__private::serde::de::Error::custom(::std::format!(#message, #found, #list)))
+            ::core::result::Result::Err(::qapi::__private::serde::de::Error::custom(::std::format!(
+                #message,
+                ::qapi::__private::Bounded(&#found),
+                #list,
+            )))
         }}
     }
 

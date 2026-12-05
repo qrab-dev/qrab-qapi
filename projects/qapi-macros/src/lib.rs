@@ -97,6 +97,12 @@ use syn::{DeriveInput, parse_macro_input};
 /// # }
 /// # pub mod __private {
 /// #     pub use serde;
+/// #     pub struct Bounded<T>(pub T);
+/// #     impl<T: std::fmt::Display> std::fmt::Display for Bounded<T> {
+/// #         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// #             self.0.fmt(f)
+/// #         }
+/// #     }
 /// #     pub struct Key<'de>(pub std::borrow::Cow<'de, str>);
 /// #     impl Key<'_> { pub fn as_str(&self) -> &str { &self.0 } }
 /// #     impl<'de> serde::Deserialize<'de> for Key<'de> {

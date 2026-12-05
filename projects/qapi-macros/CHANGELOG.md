@@ -7,6 +7,9 @@ and the version numbers follow the policy in the repository's
 
 ## Unreleased
 
+- Unknown enum values and union discriminators, and nonempty replies
+  to commands without a return value, quote escaped and bounded peer
+  text in their decode errors.
 - A member that a release moved between a type's own members and a
   flattened field, a union branch or a base, decodes into the field of
   the release that decoding reads the object as: the scoped peer's, or

@@ -10,6 +10,8 @@ release that its types are generated from.
 
 The generated sources are unchanged.
 
+- Decode errors for unknown enum values and union discriminators,
+  and unexpected command return values, escape and bound peer text.
 - A member that QEMU moved between a union's own members and its
   branches decodes into one of the two fields: the one that has it in
   the scoped peer's release, or unscoped in the newest. It decoded into

@@ -314,7 +314,10 @@ fn gen_returns_enum(
                 match <::qapi::__private::serde_json::Value as ::qapi::__private::serde::Deserialize>::deserialize(#deserializer)? {
                     ::qapi::__private::serde_json::Value::Null => ::core::result::Result::Ok(#enum_name::#variant(())),
                     ::qapi::__private::serde_json::Value::Object(#map) if #map.is_empty() => ::core::result::Result::Ok(#enum_name::#variant(())),
-                    #other => ::core::result::Result::Err(::qapi::__private::serde::de::Error::custom(::std::format!(#message, #other))),
+                    #other => ::core::result::Result::Err(::qapi::__private::serde::de::Error::custom(::std::format!(
+                        #message,
+                        ::qapi::__private::Bounded(&#other),
+                    ))),
                 }
             }
         } else {

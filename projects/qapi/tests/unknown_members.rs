@@ -2,8 +2,9 @@
 //! its branches name: a peer's unknown member is skipped as it is read.
 use qapi::{
     __private::{QapiMembers, deserialize_object},
+    QapiFlatUnion, RunState,
     commands::DeviceAdd,
-    qga::{GuestCpuStats, GuestCpuStatsBranch},
+    qga::{GuestCpuStats, GuestCpuStatsBranch, commands::GuestFstrimReturns},
 };
 use serde_json::json;
 
@@ -93,4 +94,47 @@ fn free_form_members_are_all_kept() {
     let arguments = add.arguments.unwrap();
     assert_eq!(arguments["netdev"], "tap0");
     assert_eq!(arguments["mac"], "52:54:00:12:34:56");
+}
+
+fn long_peer_text() -> String {
+    format!("peer\n\u{1b}\u{202e}{}", "x".repeat(100_000))
+}
+
+fn assert_bounded_error(error: serde_json::Error) {
+    let message = error.to_string();
+    assert!(!message.contains(['\n', '\u{1b}', '\u{202e}']));
+    assert!(message.len() < 1_024, "error retained {} bytes", message.len());
+    assert!(message.contains("peer"));
+    assert!(message.contains("more bytes"));
+}
+
+#[test]
+fn unknown_enum_value_quotes_bounded_peer_text() {
+    assert_bounded_error(
+        serde_json::from_value::<RunState>(json!(long_peer_text()))
+            .unwrap_err(),
+    );
+}
+
+#[test]
+fn unknown_union_discriminator_quotes_bounded_peer_text() {
+    let error = qapi::with_version((10, 2, 0), || {
+        GuestCpuStatsBranch::deserialize_variant(
+            &long_peer_text(),
+            serde_json::Map::new(),
+        )
+    })
+    .unwrap_err();
+    assert_bounded_error(error);
+}
+
+#[test]
+fn unexpected_unit_return_quotes_bounded_peer_text() {
+    let error = qapi::with_version((1, 2, 0), || {
+        serde_json::from_value::<GuestFstrimReturns>(
+            json!({"unexpected":long_peer_text()}),
+        )
+    })
+    .unwrap_err();
+    assert_bounded_error(error);
 }
