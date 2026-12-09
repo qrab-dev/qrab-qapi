@@ -11,7 +11,10 @@ use crate::{
     Error, ProtocolViolation, Result, engine,
     framing::{self, JsonReader},
 };
+use qapi_core::QapiCommand;
+use serde::Serialize;
 use serde_json::{Value, json};
+use std::any::TypeId;
 use tokio::{
     io::AsyncWriteExt,
     net::{
@@ -60,6 +63,18 @@ fn expect(command: &ParsedCommand, expected: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a typed reply for anything but the command just read.
+fn expect_typed<C: QapiCommand>(last: Option<&ParsedCommand>) -> Result<()> {
+    match last {
+        Some(command) if command.name == C::NAME => Ok(()),
+        other => Err(Error::Protocol(ProtocolViolation::UnexpectedCommand {
+            expected: C::NAME,
+            found: other.map(|c| c.name.clone()).unwrap_or_default(),
+            oob: other.is_some_and(|c| c.oob),
+        })),
+    }
+}
+
 /// The largest message a mock session reads or writes.
 const LIMIT: usize = 64 * 1024 * 1024 + 1024;
 
@@ -69,6 +84,8 @@ pub struct QmpReader {
     reader: JsonReader<OwnedReadHalf>,
     // Whether the client enabled OOB; `exec-oob` is refused until it has.
     oob: bool,
+    // The last command read, which the typed reply is checked against.
+    last: Option<ParsedCommand>,
 }
 
 impl std::fmt::Debug for QmpReader {
@@ -83,10 +100,18 @@ impl std::fmt::Debug for QmpReader {
 #[derive(Debug)]
 pub struct QmpWriter {
     writer: OwnedWriteHalf,
+    // The release this mock advertised. Held here, not on the session, so
+    // that the half from `QmpSession::split` can serialize a typed reply.
+    version: Option<(u32, u32, u32)>,
 }
 
 impl QmpReader {
     pub async fn recv_command_full(&mut self) -> Result<ParsedCommand> {
+        let command = self.read_command().await?;
+        self.last = Some(command.clone());
+        Ok(command)
+    }
+    async fn read_command(&mut self) -> Result<ParsedCommand> {
         let bytes = self.reader.next().await?;
         let mut value: Value =
             serde_json::from_slice(&bytes).map_err(Error::Malformed)?;
@@ -110,6 +135,54 @@ impl QmpReader {
 }
 
 impl QmpWriter {
+    /// Records the release this mock speaks, which the typed replies
+    /// serialize for. [`QmpSession::send_greeting`] sets it; a guest agent,
+    /// which advertises its version in its own `guest-info` reply rather
+    /// than in a greeting, sets it through [`QgaSession::set_version`].
+    pub fn set_version(&mut self, major: u32, minor: u32, micro: u32) {
+        self.version = Some((major, minor, micro));
+    }
+    /// The reply body for `C`'s own [`Returns`](QapiCommand::Returns),
+    /// serialized for the recorded release.
+    fn reply_body<C: QapiCommand>(&self, returns: &C::Returns) -> Result<Value>
+    where
+        C::Returns: Serialize,
+    {
+        let version = self
+            .version
+            .ok_or(Error::Protocol(ProtocolViolation::MissingGreeting))?;
+        // `with_version` must not wrap an await, so encode before sending.
+        let value =
+            qapi_core::to_value(version, returns).map_err(Error::Encode)?;
+        // A command that returns nothing has `()` for its Returns, which
+        // serde writes as `null`. QEMU answers such a command with `{}`, so
+        // send that: a fixture must not state a reply QEMU never sends.
+        // Only `()` is answered that way, by its type and not by the value
+        // it encoded to, so a return type whose own null is a value keeps
+        // it rather than being reshaped into an object QEMU never sends.
+        Ok(if TypeId::of::<C::Returns>() == TypeId::of::<()>() {
+            json!({})
+        } else {
+            value
+        })
+    }
+    /// Replies with `C`'s own [`Returns`](QapiCommand::Returns) under an
+    /// explicit response id, for a mock that reads several commands before
+    /// answering, or answers them out of order.
+    ///
+    /// This half never saw the command, so it cannot check the reply against
+    /// it; [`QmpSession::send_reply`] does.
+    pub async fn send_reply_with_id<C: QapiCommand>(
+        &mut self,
+        returns: &C::Returns,
+        id: Option<Value>,
+    ) -> Result<()>
+    where
+        C::Returns: Serialize,
+    {
+        let value = self.reply_body::<C>(returns)?;
+        self.send_return_with_id(value, id).await
+    }
     async fn send(&mut self, value: Value) -> Result<()> {
         framing::write_json(&mut self.writer, &value, LIMIT).await
     }
@@ -175,8 +248,9 @@ impl QmpSession {
             reader: QmpReader {
                 reader: JsonReader::new(read, LIMIT),
                 oob: false,
+                last: None,
             },
-            writer: QmpWriter { writer: write },
+            writer: QmpWriter { writer: write, version: None },
             last_id: None,
             offered: None,
             expect_probe: true,
@@ -215,6 +289,7 @@ impl QmpSession {
         minor: u32,
         micro: u32,
     ) -> Result<()> {
+        self.writer.set_version(major, minor, micro);
         self.writer.send(json!({"QMP": {"version": {"qemu": {"major": major, "minor": minor, "micro": micro}, "package": ""}, "capabilities": ["oob"]}})).await
     }
     /// Answer `qmp_capabilities`, then the client's `query-commands`. The
@@ -278,12 +353,60 @@ impl QmpSession {
             None => self.reader.recv_command_full().await?,
         };
         self.last_id = command.id.clone();
+        self.reader.last = Some(command.clone());
         Ok(command)
     }
     /// Replies to the most recently received command. For pipelined mocks,
     /// preserve each ParsedCommand.id and use send_return_with_id instead.
     pub async fn send_return(&mut self, value: Value) -> Result<()> {
         self.writer.send_return_with_id(value, self.last_id.clone()).await
+    }
+    /// Replies to the last received command with that command's own
+    /// [`Returns`](QapiCommand::Returns) type, serialized for the release
+    /// this mock advertised in [`send_greeting`](Self::send_greeting). The
+    /// fixture therefore states the reply as values, and the wire layout
+    /// follows the advertised release: the same value emits each release's
+    /// field names, so a schema change reaches the fixture as a compile
+    /// error rather than as a reply that silently stops decoding.
+    ///
+    /// A command that returns nothing is answered with `{}`, as QEMU
+    /// answers it, not with the `null` a bare serde unit would give.
+    ///
+    /// Answering a command other than `C` is a test bug, so it fails with
+    /// [`ProtocolViolation::UnexpectedCommand`] instead of sending. An
+    /// out-of-band command may be answered: the client awaits its reply
+    /// like any other.
+    ///
+    /// Prefer [`send_return`](Self::send_return) with a hand-written
+    /// [`Value`] when the wire bytes are themselves what the test asserts,
+    /// such as a field whose name differs across releases: building that
+    /// reply from the generated types would encode and decode through the
+    /// same definition and prove nothing.
+    pub async fn send_reply<C: QapiCommand>(
+        &mut self,
+        returns: &C::Returns,
+    ) -> Result<()>
+    where
+        C::Returns: Serialize,
+    {
+        expect_typed::<C>(self.reader.last.as_ref())?;
+        let id = self.last_id.clone();
+        self.writer.send_reply_with_id::<C>(returns, id).await
+    }
+    /// [`send_reply`](Self::send_reply) under an explicit response id, for a
+    /// mock that reads several commands before answering, or answers them
+    /// out of order. The id comes from the `ParsedCommand` being answered,
+    /// which is not necessarily the last one read, so the reply is not
+    /// checked against it.
+    pub async fn send_reply_with_id<C: QapiCommand>(
+        &mut self,
+        returns: &C::Returns,
+        id: Option<Value>,
+    ) -> Result<()>
+    where
+        C::Returns: Serialize,
+    {
+        self.writer.send_reply_with_id::<C>(returns, id).await
     }
     pub async fn send_return_with_id(
         &mut self,
@@ -335,6 +458,27 @@ impl QgaSession {
     }
     pub async fn send_return(&mut self, value: Value) -> Result<()> {
         self.writer.send_return_with_id(value, None).await
+    }
+    /// Records the release this agent reports. A guest agent advertises its
+    /// version in its own `guest-info` reply rather than in a greeting, so
+    /// set it to the version that reply carries; [`send_reply`](Self::send_reply)
+    /// serializes for it.
+    pub fn set_version(&mut self, major: u32, minor: u32, micro: u32) {
+        self.writer.set_version(major, minor, micro);
+    }
+    /// Replies to the last received command with that command's own
+    /// [`Returns`](QapiCommand::Returns), as
+    /// [`QmpSession::send_reply`] does. A guest agent's replies carry no
+    /// id, and it never answers an out-of-band command.
+    pub async fn send_reply<C: QapiCommand>(
+        &mut self,
+        returns: &C::Returns,
+    ) -> Result<()>
+    where
+        C::Returns: Serialize,
+    {
+        expect_typed::<C>(self.reader.last.as_ref())?;
+        self.writer.send_reply_with_id::<C>(returns, None).await
     }
     pub async fn send_error(&mut self, class: &str, desc: &str) -> Result<()> {
         self.writer.send_error_with_id(class, desc, None).await

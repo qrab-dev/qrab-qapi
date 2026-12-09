@@ -374,3 +374,42 @@ client that turns the query off, `expect_probe(false)` keeps `negotiate` from
 waiting for it; otherwise `negotiate` keeps that client's first command for
 the next read. A mock guest agent lists its commands in the `guest-info` reply
 it sends.
+
+A mock answers either as values or as wire JSON, and the choice matters.
+`QmpSession::send_reply::<C>(&returns)` takes the command's own
+`QapiCommand::Returns` and serializes it for the release the mock advertised
+in `send_greeting`, so the fixture states what the peer reports and the wire
+layout follows that release. It is the default for a test whose subject is the
+behaviour driven by a reply: a renamed or added field reaches such a fixture as
+a compile error or an `Encode` error, instead of as a reply that still looks
+reasonable and no longer decodes. The mock also refuses to answer a command it
+did not just receive, which catches a fixture that replies to the wrong one.
+
+A command that returns nothing has `()` for its `Returns`, and the typed
+reply answers it with `{}`, as QEMU does, rather than the `null` a bare serde
+unit would give. Such a fixture is still worth typing: if that command later
+returns data, its `Returns` stops being `()` and the fixture stops compiling,
+where a hand-written `{}` would keep passing against a reply that has grown
+fields. `{}` is chosen by the `()` type and not by the encoded value, so a
+return type whose own null is a value keeps it.
+
+`send_reply` answers the command just read, under its id. A mock that reads
+several commands before answering, or answers them out of order, uses
+`send_reply_with_id` with the id of the `ParsedCommand` it is answering; that
+form does not check the reply against the last command read, because it need
+not be answering it. An out-of-band command is answered like any other. The
+version is recorded on the writer, so the `QmpWriter` from `QmpSession::split`
+can answer typed while the reader half reads. `QgaSession` answers typed too,
+but a guest agent advertises its version in its own `guest-info` reply rather
+than in a greeting, so set it with `set_version`; without it a typed reply is
+refused rather than guessed. The name is checked before the version, so
+answering the wrong command reports that first.
+
+`send_return` with a hand-written `Value` stays correct where the generated
+types cannot state the reply, or where the wire bytes are themselves the
+subject. A malformed reply a client must reject is not a value those types can
+hold, and the `guest-info` reply establishes the release a typed reply would
+encode for. A typed reply shows which field a release selects, but it encodes
+and decodes through the same definition, so it cannot show that the field's
+name on the wire is QEMU's: asserting that spelling needs a hand-written
+oracle, and `qapi::to_value` is the way to assert a decoded value against it.

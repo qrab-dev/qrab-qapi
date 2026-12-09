@@ -7,6 +7,24 @@ and the version numbers follow the policy in the repository's
 
 ## Unreleased
 
+- Mock sessions answer a command with its own `QapiCommand::Returns` type:
+  `server::QmpSession::send_reply`, `send_reply_with_id` for a mock that
+  reads several commands before answering or answers them out of order,
+  `server::QmpWriter::send_reply_with_id` for the half that `split` returns,
+  and `server::QgaSession::send_reply`. The reply is serialized for the
+  release the mock advertised in its greeting, so a fixture states what the
+  peer reports and the wire layout follows that release; a field the release
+  lacks is an encode error rather than a reply the client cannot decode. A
+  command that returns nothing is answered with `{}`, as QEMU answers it;
+  that belongs to a `()` return type alone, so a return type whose own null
+  is a value keeps it. `send_reply` refuses a reply for a command the
+  session did not read; the `send_reply_with_id` forms name the command they
+  answer and do not check it. A guest agent reports its version in its own
+  `guest-info` reply rather than a greeting, so `QgaSession::set_version`
+  records it, and `QmpWriter::set_version` records one for a writer that
+  `split` returned or a mock that sends no greeting. `send_return` with a
+  hand-written value remains right where the wire bytes are themselves
+  under test.
 - Blocking clients, behind the new `blocking` feature: `blocking::Qmp` and
   `blocking::Qga` on the standard library's socket, with no async runtime
   and no thread. Their calls take `&mut self` and run one at a time, with

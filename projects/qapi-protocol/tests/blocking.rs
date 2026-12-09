@@ -723,3 +723,25 @@ fn the_guest_agent_handshake_skips_stale_output_and_reports_a_refusal() {
     }
     peer.join().unwrap();
 }
+
+/// The mock's typed reply reaches the blocking client unchanged: the mock
+/// is always Tokio, so each client runtime needs its own proof.
+#[test]
+fn a_typed_reply_reaches_the_blocking_client() {
+    let (mut qmp, peer) =
+        qmp(ClientOptions::default(), |mut session| async move {
+            assert_eq!(session.recv_command().await.unwrap().0, "query-status");
+            let status = qapi::StatusInfo::new(false, qapi::RunState::Paused);
+            session.send_reply::<QueryStatus>(&status).await.unwrap();
+            // `stop` returns nothing: the void reply must be {} here too.
+            assert_eq!(session.recv_command().await.unwrap().0, "stop");
+            session.send_reply::<Stop>(&()).await.unwrap();
+            closed(&mut session).await;
+        });
+    let status = qmp.execute(&QueryStatus::default()).unwrap();
+    assert!(!status.running);
+    assert!(matches!(status.status, qapi::RunState::Paused));
+    qmp.execute(&Stop::default()).unwrap();
+    qmp.shutdown();
+    peer.join().unwrap();
+}

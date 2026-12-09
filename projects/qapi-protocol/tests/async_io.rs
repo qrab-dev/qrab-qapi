@@ -534,3 +534,34 @@ async fn the_clients_run_under_an_executor_that_is_not_async_ios() {
     driver.await.unwrap();
     peer.join().unwrap();
 }
+
+/// The mock's typed reply reaches the async-io client unchanged: the mock is
+/// always Tokio, so each client runtime needs its own proof.
+#[test]
+fn a_typed_reply_reaches_the_async_io_client() {
+    run(|executor| async move {
+        let (qmp, _events, driver, peer) =
+            qmp(ClientOptions::default(), |mut session| async move {
+                assert_eq!(
+                    session.recv_command().await.unwrap().0,
+                    "query-status"
+                );
+                let status =
+                    qapi::StatusInfo::new(false, qapi::RunState::Paused);
+                session.send_reply::<QueryStatus>(&status).await.unwrap();
+                // `stop` returns nothing: the void reply must be {} here too.
+                assert_eq!(session.recv_command().await.unwrap().0, "stop");
+                session.send_reply::<Stop>(&()).await.unwrap();
+                closed(&mut session).await;
+            })
+            .await;
+        let driver = executor.spawn(driver);
+        let status = qmp.execute(&QueryStatus::default()).await.unwrap();
+        assert!(!status.running);
+        assert!(matches!(status.status, qapi::RunState::Paused));
+        qmp.execute(&Stop::default()).await.unwrap();
+        qmp.shutdown().await;
+        driver.await;
+        peer.join().unwrap();
+    });
+}
