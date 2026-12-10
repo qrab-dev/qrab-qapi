@@ -63,8 +63,15 @@ decoding errors: `#[non_exhaustive]` changes nothing at run time.
 | --- | --- | --- | --- |
 | `qrab-qapi` | `qrab-qapi-macros` | `=0.y.z`, exact | The expansion calls run-time items of `qrab-qapi` that are not public API (`qapi::__private`), and the generated sources use attribute keys that only some macro versions accept. |
 | `qrab-qapi` | `qrab-qapi-codegen`, the optional build dependency of `schema-docs` | `=0.y.z`, exact | `schema-docs` must regenerate the same API with the generator that wrote the checked-in sources. |
-| `qrab-qapi` | `qrab-qapi-core` | `0.y.z`, a caret on its minor | The runtime, which `qrab-qapi` re-exports at the same paths. The expansion uses only its public API. |
+| `qrab-qapi` | `qrab-qapi-core` | `0.y.z`, a caret on its minor | The runtime re-exports and the hidden compatibility items that the expansion uses through `qapi::__private`. |
 | `qrab-qapi-protocol` | `qrab-qapi-core` | `0.y.z`, a caret on its minor | Its API takes the runtime's traits and errors, not the generated types, below. |
+
+`qapi_core::Bounded` is hidden from documentation and is part of the
+compatibility contract between the sibling crates. The generated code uses it
+through `qapi::__private`, and `qrab-qapi-protocol` uses it directly to format
+remote errors. Preserve its constructor and formatting interface within the
+core minor that those releases require. Review changes to this contract
+explicitly because the automated SemVer check omits hidden items.
 
 The exact requirements follow serde, which requires its derive crate
 exactly because the derived code uses serde items that SemVer does not
