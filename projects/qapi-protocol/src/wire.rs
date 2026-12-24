@@ -1,8 +1,6 @@
 use crate::{
-    Error, InvalidRequestKind, PeerCommands, ProtocolViolation, RemoteError,
-    Required, Result, Unavailability,
+    Error, InvalidRequestKind, ProtocolViolation, RemoteError, Result,
 };
-use qapi_core::QapiCommand;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use std::any::TypeId;
@@ -24,60 +22,6 @@ pub(crate) fn request(name: &str, args: Value, oob: bool) -> Result<Value> {
         value["arguments"] = args;
     }
     Ok(value)
-}
-
-/// Serialize a typed command for a peer release and the command list the
-/// peer gave, if any. A command outside the peer's release, a command the
-/// peer did not list, or a type, variant or field it uses that is outside
-/// the release, is `Unavailable`.
-pub(crate) fn command<C: QapiCommand>(
-    cmd: &C,
-    version: (u32, u32, u32),
-    peer: Option<&PeerCommands>,
-    oob: bool,
-) -> Result<Value> {
-    if let Some(reason) = Required::of::<C>().refusal(version, peer) {
-        return Err(Error::Unavailable {
-            name: C::NAME.into(),
-            version,
-            reason,
-        });
-    }
-    let args =
-        qapi_core::to_value(version, cmd).map_err(|error| match error {
-            qapi_core::EncodeError::Unavailable { name, version } => {
-                Error::Unavailable {
-                    name,
-                    version,
-                    reason: Unavailability::Release,
-                }
-            }
-            error => Error::Encode(error),
-        })?;
-    request(C::NAME, args, oob)
-}
-
-/// The refusal of a typed command that sends no success response, which a
-/// call would wait for until its deadline.
-pub(crate) fn no_success_response<C: QapiCommand>() -> Error {
-    Error::InvalidRequest(InvalidRequestKind::NoSuccessResponse {
-        command: C::NAME.into(),
-    })
-}
-
-/// Refuse a raw command `name` that the peer did not list. Without a list,
-/// any name goes to the peer.
-pub(crate) fn offered(
-    name: &str,
-    version: (u32, u32, u32),
-    peer: Option<&PeerCommands>,
-) -> Result<()> {
-    match peer.and_then(|peer| peer.refusal(name)) {
-        Some(reason) => {
-            Err(Error::Unavailable { name: name.into(), version, reason })
-        }
-        None => Ok(()),
-    }
 }
 
 /// The top-level members of a message, borrowed from its bytes without

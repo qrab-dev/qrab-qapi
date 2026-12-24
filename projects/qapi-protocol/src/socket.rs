@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod sealed {
+pub(crate) mod sealed {
     pub trait Sealed {}
 }
 

@@ -4,10 +4,11 @@
 //! wait for it.
 //!
 //! Every client also connects to a socket of Linux's abstract namespace,
-//! which a path that begins with a NUL byte names.
+//! which a path that begins with a NUL byte names, and refuses options that
+//! cannot work.
 use qapi_protocol::{
-    ClientOptions, Error, Qmp, TimeoutPhase, async_io, blocking, qga::Qga,
-    server::QmpSession,
+    ClientOptions, Error, InvalidRequestKind, Qmp, TimeoutPhase, async_io,
+    blocking, qga::Qga, server::QmpSession,
 };
 use std::{
     os::unix::net::{UnixListener, UnixStream},
@@ -207,4 +208,69 @@ fn a_blocking_client_connects_to_an_abstract_name() {
     let path = abstract_listener("blocking");
     let qmp = blocking::Qmp::connect(&path).unwrap();
     assert_eq!(qmp.version(), (11, 1, 3));
+}
+
+// `Duration::MAX` does not mean "no timeout": the clock cannot hold its end.
+// A Tokio channel panics without capacity, and with more than its limit.
+#[tokio::test]
+async fn every_client_refuses_options_that_cannot_work() {
+    let default = ClientOptions::default;
+    let (zero, max) = (Duration::ZERO, Duration::MAX);
+    for (name, options) in [
+        ("connect_timeout", default().with_connect_timeout(zero)),
+        ("connect_timeout", default().with_connect_timeout(max)),
+        ("handshake_timeout", default().with_handshake_timeout(zero)),
+        ("handshake_timeout", default().with_handshake_timeout(max)),
+        ("command_timeout", default().with_command_timeout(zero)),
+        ("command_timeout", default().with_command_timeout(max)),
+        ("max_message_bytes", default().with_max_message_bytes(0)),
+        ("max_event_bytes", default().with_max_event_bytes(0)),
+        ("event_capacity", default().with_event_capacity(0)),
+        ("event_capacity", default().with_event_capacity(usize::MAX)),
+    ] {
+        // The peer is gone, so a client that connects fails at once.
+        let stream = || tokio::net::UnixStream::pair().unwrap().0;
+        let std_stream = || UnixStream::pair().unwrap().0;
+        for (client, refused) in [
+            (
+                "Qmp",
+                Qmp::from_stream_with_options(stream(), options.clone())
+                    .await
+                    .err(),
+            ),
+            (
+                "Qga",
+                Qga::from_stream_with_options(stream(), options.clone())
+                    .await
+                    .err(),
+            ),
+            (
+                "blocking::Qmp",
+                blocking::Qmp::from_stream_with_options(
+                    std_stream(),
+                    options.clone(),
+                )
+                .err(),
+            ),
+            (
+                "blocking::Qga",
+                blocking::Qga::from_stream_with_options(
+                    std_stream(),
+                    options.clone(),
+                )
+                .err(),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    refused,
+                    Some(Error::InvalidRequest(InvalidRequestKind::Options {
+                        option,
+                        ..
+                    })) if option == name
+                ),
+                "{client}, {name}: {refused:?}"
+            );
+        }
+    }
 }

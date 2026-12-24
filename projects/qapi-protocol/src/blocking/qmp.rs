@@ -1,13 +1,12 @@
 use super::Channel;
 use crate::{
-    ClientOptions, Error, Greeting, InvalidRequestKind, PeerCommands, QmpEvent,
-    Required, Result, TimeoutPhase,
+    ClientOptions, Error, Greeting, PeerCommands, QmpEvent, Required, Result,
+    TimeoutPhase,
     engine::{
-        Inbound,
         connection::{self, Output, QmpConnection, Request},
         qmp::{Established, QmpHandshake},
     },
-    wire,
+    peer::Peer,
 };
 use qapi_core::QapiCommand;
 use rustix::event::PollFlags;
@@ -49,7 +48,7 @@ const READS: usize = 64;
 /// the next begins.
 pub struct Qmp {
     greeting: Greeting,
-    commands: Option<PeerCommands>,
+    peer: Peer,
     options: ClientOptions,
     // Its waiter is `()`: at most one request is in flight.
     connection: QmpConnection<()>,
@@ -117,15 +116,15 @@ impl Qmp {
                 channel.frame(limit, deadline)?.ok_or_else(timed_out)?;
             handshake.handle_frame(&frame)?;
         }
-        let Established { greeting, oob, commands, events, dropped } =
+        let Established { greeting, peer, oob, events, dropped } =
             handshake.finish();
         let mut connection = QmpConnection::new(&options, oob, events);
         // What the peer sent right after the handshake's last reply.
-        Self::frames(&mut connection, &mut channel.inbound, limit);
+        connection.handle_input(&mut channel.inbound);
         let channel = connection.close_reason().is_none().then_some(channel);
         Ok(Self {
             greeting,
-            commands,
+            peer,
             options,
             connection,
             channel,
@@ -138,8 +137,7 @@ impl Qmp {
         &self.greeting
     }
     pub fn version(&self) -> (u32, u32, u32) {
-        let v = self.greeting.version.qemu;
-        (v.major, v.minor, v.micro)
+        self.peer.version
     }
 
     /// The commands this QEMU listed in reply to the `query-commands` the
@@ -147,21 +145,21 @@ impl Qmp {
     /// [`ClientOptions::probe_commands`] was off or the peer answered with
     /// an error; the calls are then checked against the release alone.
     pub fn commands(&self) -> Option<&PeerCommands> {
-        self.commands.as_ref()
+        self.peer.commands.as_ref()
     }
 
     /// Whether the peer can run `C`: its release has the command and, when
     /// the peer listed its commands, the list names it. The arguments of a
     /// call can still use an item the release lacks.
     pub fn supports<C: QapiCommand>(&self) -> bool {
-        Required::of::<C>().refusal(self.version(), self.commands()).is_none()
+        self.peer.refusal(&Required::of::<C>()).is_none()
     }
 
     /// Check that the peer can run every command in `required`, as
     /// [`supports`](Self::supports) does, without sending anything. The
     /// error lists all those it cannot run.
     pub fn require(&self, required: &[Required]) -> Result<()> {
-        crate::require(required, self.version(), self.commands())
+        self.peer.require(required)
     }
 
     /// The events dropped so far: those larger than
@@ -195,13 +193,9 @@ impl Qmp {
         cmd: &C,
         duration: Duration,
     ) -> Result<C::Returns> {
-        if !C::sends_success_response(self.version()) {
-            return Err(wire::no_success_response::<C>());
-        }
-        let request =
-            wire::command(cmd, self.version(), self.commands(), false)?;
+        let request = self.peer.command(cmd, false)?;
         let reply = self.dispatch(request, Vec::new(), duration)?;
-        qapi_core::with_version(self.version(), || wire::decode(&reply))
+        self.peer.decode(&reply)
     }
 
     /// Run the command `name` with `args`, a JSON object (`{}` for none), and
@@ -287,11 +281,7 @@ impl Qmp {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<QmpEvent>> {
-        let until = Instant::now().checked_add(timeout).ok_or(
-            Error::InvalidRequest(InvalidRequestKind::TimeoutTooLarge {
-                timeout,
-            }),
-        )?;
+        let until = connection::deadline(Instant::now(), timeout)?;
         loop {
             if let Some(event) = self.next_event(Some(until)) {
                 return Ok(Some(event));
@@ -313,10 +303,9 @@ impl Qmp {
         fds: Vec<OwnedFd>,
         duration: Duration,
     ) -> Result<T> {
-        let request = wire::request(name, args, false)?;
-        wire::offered(name, self.version(), self.commands())?;
+        let request = self.peer.raw(name, args, false)?;
         let reply = self.dispatch(request, fds, duration)?;
-        qapi_core::with_version(self.version(), || wire::decode(&reply))
+        self.peer.decode(&reply)
     }
 
     /// Give the connection a request and run it until the request's
@@ -338,11 +327,7 @@ impl Qmp {
         if let Some(reason) = self.close_reason() {
             return Err(Error::Disconnected(reason));
         }
-        let deadline = Instant::now().checked_add(duration).ok_or(
-            Error::InvalidRequest(InvalidRequestKind::TimeoutTooLarge {
-                timeout: duration,
-            }),
-        )?;
+        let deadline = connection::deadline(Instant::now(), duration)?;
         let request = Request { json: request, fds, oob: false, deadline };
         self.connection.submit(request, ()).map_err(|((), error)| error)?;
         loop {
@@ -387,11 +372,9 @@ impl Qmp {
             }
             match channel.try_fill() {
                 Ok(Some(0)) => self.connection.close(channel.inbound.eof()),
-                Ok(Some(_)) => Self::frames(
-                    &mut self.connection,
-                    &mut channel.inbound,
-                    self.options.max_message_bytes,
-                ),
+                Ok(Some(_)) => {
+                    self.connection.handle_input(&mut channel.inbound);
+                }
                 Ok(None) => break,
                 Err(error) => self.connection.close(error.into()),
             }
@@ -412,22 +395,6 @@ impl Qmp {
             self.channel = None;
         }
         writing
-    }
-
-    /// Give the connection every message read so far. One that breaks the
-    /// protocol closes the connection.
-    fn frames(
-        connection: &mut QmpConnection<()>,
-        inbound: &mut Inbound,
-        limit: usize,
-    ) {
-        while connection.close_reason().is_none() {
-            match inbound.frame(limit) {
-                Ok(Some(frame)) => connection.handle_frame(&frame),
-                Ok(None) => break,
-                Err(error) => connection.close(error),
-            }
-        }
     }
 
     /// Queue the events among the connection's outputs, and return the

@@ -529,16 +529,3 @@ async fn a_unit_reply_must_be_an_empty_object() {
     assert!(matches!(result, Err(Error::Decode(_))), "{result:?}");
     assert!(!client.is_closed());
 }
-
-#[tokio::test]
-async fn an_event_capacity_beyond_the_channel_limit_is_refused() {
-    let options = ClientOptions::default().with_event_capacity(usize::MAX);
-    let (client, _peer) = UnixStream::pair().unwrap();
-    assert!(matches!(
-        Qmp::from_stream_with_options(client, options).await,
-        Err(Error::InvalidRequest(InvalidRequestKind::Options {
-            option: "event_capacity",
-            ..
-        }))
-    ));
-}

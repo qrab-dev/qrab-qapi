@@ -2,6 +2,7 @@
 use crate::{
     ClientOptions, Error, PeerCommands, ProtocolViolation, QmpEvent, Result,
     engine::encode,
+    peer::Peer,
     wire::{self, Envelope},
 };
 use serde::{Deserialize, Serialize};
@@ -72,11 +73,12 @@ enum Step {
 /// What a finished QMP handshake learned.
 pub(crate) struct Established {
     pub greeting: Greeting,
+    /// The greeting's release, and the commands of the reply to the probe:
+    /// `None` when it was off or refused.
+    pub peer: Peer,
     /// Whether the handshake enabled OOB: the client uses it and the peer
     /// offered it.
     pub oob: bool,
-    /// The reply to the probe, `None` when it was off or refused.
-    pub commands: Option<PeerCommands>,
     /// The first events that arrived during the handshake, in order: as
     /// many as the session queues.
     pub events: Vec<QmpEvent>,
@@ -214,12 +216,16 @@ impl QmpHandshake {
 
     pub fn finish(self) -> Established {
         debug_assert!(self.is_done(), "the handshake is not done");
+        let greeting =
+            self.greeting.expect("a finished handshake has its greeting");
+        let QemuVersion { major, minor, micro } = greeting.version.qemu;
         Established {
-            greeting: self
-                .greeting
-                .expect("a finished handshake has its greeting"),
+            greeting,
+            peer: Peer {
+                version: (major, minor, micro),
+                commands: self.commands,
+            },
             oob: self.oob,
-            commands: self.commands,
             events: self.events,
             dropped: self.dropped,
         }
@@ -292,7 +298,7 @@ mod tests {
         let established = handshake.finish();
         assert!(established.oob);
         assert_eq!(established.greeting.version.qemu.minor, 1);
-        let commands = established.commands.unwrap();
+        let commands = established.peer.commands.unwrap();
         assert_eq!(
             commands.names().collect::<Vec<_>>(),
             ["query-status", "stop"]
@@ -312,7 +318,7 @@ mod tests {
         assert!(handshake.is_done());
         let established = handshake.finish();
         assert!(!established.oob);
-        assert!(established.commands.is_none());
+        assert!(established.peer.commands.is_none());
     }
 
     #[test]
@@ -347,7 +353,7 @@ mod tests {
             &mut handshake,
             br#"{"error": {"class": "CommandNotFound", "desc": "no"}, "id": 0}"#,
         );
-        assert!(handshake.finish().commands.is_none());
+        assert!(handshake.finish().peer.commands.is_none());
     }
 
     #[test]

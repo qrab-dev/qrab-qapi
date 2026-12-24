@@ -3,6 +3,7 @@ use crate::{
     ClientOptions, Error, InvalidRequestKind, PeerCommands, RemoteError,
     Result, TimeoutPhase,
     engine::{SyncLine, encode},
+    peer::Peer,
     wire,
 };
 use serde_json::{Value, json, value::RawValue};
@@ -89,8 +90,7 @@ pub(crate) struct QgaHandshake {
     probe: bool,
     limit: usize,
     transmit: Option<Vec<u8>>,
-    version: (u32, u32, u32),
-    commands: Option<PeerCommands>,
+    peer: Option<Peer>,
 }
 
 impl QgaHandshake {
@@ -105,8 +105,7 @@ impl QgaHandshake {
             probe: options.probe_commands,
             limit: options.max_message_bytes,
             transmit: Some(bytes),
-            version: (0, 0, 0),
-            commands: None,
+            peer: None,
         })
     }
 
@@ -166,17 +165,18 @@ impl QgaHandshake {
         );
         let info: GuestInfo =
             wire::decode(wire::response(&wire::envelope(bytes)?)?)?;
-        self.version = qapi_core::parse_qga_version(&info.version)
-            .map_err(Error::AgentVersion)?;
-        self.commands = self.probe.then(|| agent_commands(&info)).flatten();
+        self.peer = Some(Peer {
+            version: qapi_core::parse_qga_version(&info.version)
+                .map_err(Error::AgentVersion)?,
+            commands: self.probe.then(|| agent_commands(&info)).flatten(),
+        });
         self.step = Step::Done;
         Ok(())
     }
 
     /// The agent's release and the commands it listed.
-    pub fn finish(self) -> ((u32, u32, u32), Option<PeerCommands>) {
-        debug_assert!(self.is_done(), "the handshake is not done");
-        (self.version, self.commands)
+    pub fn finish(self) -> Peer {
+        self.peer.expect("a finished handshake has its peer")
     }
 }
 
@@ -351,7 +351,7 @@ mod tests {
             )
             .unwrap();
         assert!(handshake.is_done());
-        let (version, commands) = handshake.finish();
+        let Peer { version, commands } = handshake.finish();
         assert_eq!(version, (9, 2, 0));
         let commands = commands.unwrap();
         assert_eq!(
@@ -366,19 +366,20 @@ mod tests {
         let info = br#"{"return": {"version": "9.2.0", "supported_commands": [{"name": "guest-info", "enabled": true}]}}"#;
         let mut handshake = synced(false);
         handshake.handle_frame(info).unwrap();
-        assert!(handshake.finish().1.is_none());
+        assert!(handshake.finish().commands.is_none());
         // A list that lacks guest-info, which every agent that answers has.
         let mut handshake = synced(true);
         handshake
             .handle_frame(br#"{"return": {"version": "9.2.0", "supported_commands": []}}"#)
             .unwrap();
-        assert!(handshake.finish().1.is_none());
+        assert!(handshake.finish().commands.is_none());
         // qemu-ga 0.15 sends only its version.
         let mut handshake = synced(true);
         handshake
             .handle_frame(br#"{"return": {"version": "0.15.0"}}"#)
             .unwrap();
-        assert_eq!(handshake.finish(), ((0, 15, 0), None));
+        let Peer { version, commands } = handshake.finish();
+        assert_eq!((version, commands), ((0, 15, 0), None));
     }
 
     #[test]

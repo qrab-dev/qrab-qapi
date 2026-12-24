@@ -3,7 +3,7 @@
 use crate::{
     ClientOptions, Error, InvalidRequestKind, ProtocolViolation, QmpEvent,
     Result, TimeoutPhase,
-    engine::{encode, qmp::event},
+    engine::{Inbound, encode, qmp::event},
     wire,
 };
 use serde_json::{Value, json, value::RawValue};
@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     os::fd::OwnedFd,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// QEMU recommends at most eight unanswered in-band commands so it continues
@@ -189,8 +189,8 @@ struct Writing {
 ///
 /// The client [`submit`](Self::submit)s requests, writes what
 /// [`poll_transmit`](Self::poll_transmit) gives it and records each write
-/// with [`advance`](Self::advance), passes every message it reads to
-/// [`handle_frame`](Self::handle_frame), wakes at
+/// with [`advance`](Self::advance), passes what it reads to
+/// [`handle_input`](Self::handle_input), wakes at
 /// [`poll_timeout`](Self::poll_timeout) to call
 /// [`handle_timeout`](Self::handle_timeout), and routes
 /// [`poll_output`](Self::poll_output). Time comes from the client, so a
@@ -366,9 +366,25 @@ impl<W> QmpConnection<W> {
         }
     }
 
+    /// Handle every whole message among the bytes read so far, and say
+    /// whether there was any. One that is too large closes the connection,
+    /// as one that breaks the protocol does.
+    pub fn handle_input(&mut self, inbound: &mut Inbound) -> bool {
+        let mut any = false;
+        while self.closed.is_none() {
+            match inbound.frame(self.limit) {
+                Ok(Some(frame)) => self.handle_frame(&frame),
+                Ok(None) => break,
+                Err(error) => self.close(error),
+            }
+            any = true;
+        }
+        any
+    }
+
     /// Handle one message from the peer. A message that breaks the
     /// protocol closes the connection with that error.
-    pub fn handle_frame(&mut self, bytes: &[u8]) {
+    fn handle_frame(&mut self, bytes: &[u8]) {
         if self.closed.is_some() {
             return;
         }
@@ -419,14 +435,16 @@ impl<W> QmpConnection<W> {
         self.queued.earliest().into_iter().chain(dispatched).min()
     }
 
-    /// Expire the deadlines that `now` reached: queued requests fail before
-    /// dispatch and the connection stays; dispatched ones fail after it and
-    /// close the connection.
-    pub fn handle_timeout(&mut self, now: Instant) {
+    /// Expire the deadlines that `now` reached, and say whether there was
+    /// any: queued requests fail before dispatch and the connection stays;
+    /// dispatched ones fail after it and close the connection.
+    pub fn handle_timeout(&mut self, now: Instant) -> bool {
         if self.closed.is_some() {
-            return;
+            return false;
         }
-        for request in self.queued.expire(now) {
+        let queued = self.queued.expire(now);
+        let any = !queued.is_empty();
+        for request in queued {
             self.outputs.push_back(Output::Reply(
                 request.waiter,
                 Err(Error::Timeout { phase: TimeoutPhase::BeforeDispatch }),
@@ -439,7 +457,7 @@ impl<W> QmpConnection<W> {
             .map(|(id, _)| *id)
             .collect();
         if expired.is_empty() {
-            return;
+            return any;
         }
         expired.sort_unstable();
         for id in expired {
@@ -452,6 +470,7 @@ impl<W> QmpConnection<W> {
         self.fail(Arc::new(Error::Timeout {
             phase: TimeoutPhase::AfterDispatch,
         }));
+        true
     }
 
     /// Close the connection: an I/O failure, the end of the input or a local
@@ -527,6 +546,14 @@ pub(crate) fn check(
     Ok(())
 }
 
+/// The deadline of a caller's `timeout` for a call or a wait, which starts
+/// at `now`.
+pub(crate) fn deadline(now: Instant, timeout: Duration) -> Result<Instant> {
+    now.checked_add(timeout).ok_or(Error::InvalidRequest(
+        InvalidRequestKind::TimeoutTooLarge { timeout },
+    ))
+}
+
 fn capacity(oob: bool) -> usize {
     if oob { OOB_CAPACITY } else { QMP_QUEUE_CAPACITY }
 }
@@ -534,7 +561,6 @@ fn capacity(oob: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn connection(oob: bool) -> QmpConnection<u32> {
         QmpConnection::new(&ClientOptions::default(), oob, Vec::new())

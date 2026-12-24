@@ -1,13 +1,13 @@
 use crate::{
-    ClientOptions, Error, Greeting, InvalidRequestKind, PeerCommands, QmpEvent,
-    Required, Result, Socket, TimeoutPhase,
+    ClientOptions, Error, Greeting, PeerCommands, QmpEvent, Required, Result,
+    Socket, TimeoutPhase,
     engine::{
         Inbound,
         connection::{self, Output, QmpConnection, Request},
         qmp::{Established, QmpHandshake},
     },
+    peer::Peer,
     socket::{Turn, before, read_frame, until, write_all},
-    wire,
 };
 use qapi_core::QapiCommand;
 use serde::de::DeserializeOwned;
@@ -86,30 +86,6 @@ struct Shared {
     dropped: AtomicU64,
 }
 
-/// The driver's side of [`QmpEvents`].
-struct Events {
-    tx: mpsc::Sender<QmpEvent>,
-    shared: Arc<Shared>,
-}
-
-impl Events {
-    /// Queue an event, or count it as dropped: one too large to parse
-    /// (`None`), or one that finds the queue full. Dropping the event
-    /// receiver does not close a healthy QMP connection.
-    fn deliver(&self, event: Option<QmpEvent>) {
-        let dropped = match event {
-            Some(event) => matches!(
-                self.tx.try_send(event),
-                Err(mpsc::error::TrySendError::Full(_))
-            ),
-            None => true,
-        };
-        if dropped {
-            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
 /// Records the connection as closed when the driver ends, however it ends:
 /// with the connection's reason, or [`Error::Closed`] for a driver dropped
 /// before the connection closed.
@@ -146,8 +122,8 @@ impl Drop for Closing {
 /// depth are then unknown. Commands are never retried automatically.
 pub struct Qmp {
     greeting: Greeting,
+    peer: Peer,
     oob: bool,
-    commands: Option<PeerCommands>,
     options: ClientOptions,
     requests: mpsc::UnboundedSender<Command>,
     closed: watch::Receiver<Option<Arc<Error>>>,
@@ -249,7 +225,7 @@ impl Qmp {
             }
             Ok::<_, Error>(handshake.finish())
         };
-        let Established { greeting, oob, commands, events: early, dropped } =
+        let Established { greeting, peer, oob, events: early, dropped } =
             before(until::<S>(deadline), steps)
                 .await
                 .ok_or(Error::Timeout { phase: TimeoutPhase::Handshake })??;
@@ -258,38 +234,42 @@ impl Qmp {
             dropped: AtomicU64::new(dropped),
         });
         let (event_tx, event_rx) = mpsc::channel(options.event_capacity);
-        let events = Events { tx: event_tx, shared: shared.clone() };
-        // The events of the handshake are queued before the client is returned.
-        for event in early {
-            events.deliver(Some(event));
-        }
         let (requests, request_rx) = mpsc::unbounded_channel();
         let (closed_tx, closed) = watch::channel(None);
+        let driver = Driver {
+            socket,
+            inbound,
+            connection: QmpConnection::new(&options, oob, Vec::new()),
+            requests: request_rx,
+            events: event_tx,
+            shared: shared.clone(),
+            timer: None,
+        };
+        // The events of the handshake are queued before the client is returned.
+        for event in early {
+            driver.queue_event(Some(event));
+        }
         let closing =
             Closing { closed: closed_tx, shared: shared.clone(), reason: None };
-        let connection = QmpConnection::new(&options, oob, Vec::new());
-        let driver = drive(
-            socket, inbound, connection, request_rx, events, closing, limit,
-        );
         let qmp = Self {
             greeting,
+            peer,
             oob,
-            commands,
             options,
             requests,
             closed,
             shared,
             clock: S::now,
         };
-        Ok((qmp, QmpEvents { rx: event_rx }, QmpDriver(Box::pin(driver))))
+        let driver = QmpDriver(Box::pin(drive(driver, closing)));
+        Ok((qmp, QmpEvents { rx: event_rx }, driver))
     }
 
     pub fn greeting(&self) -> &Greeting {
         &self.greeting
     }
     pub fn version(&self) -> (u32, u32, u32) {
-        let v = self.greeting.version.qemu;
-        (v.major, v.minor, v.micro)
+        self.peer.version
     }
 
     /// The commands this QEMU listed in reply to the `query-commands` the
@@ -297,14 +277,14 @@ impl Qmp {
     /// [`ClientOptions::probe_commands`] was off or the peer answered with
     /// an error; the calls are then checked against the release alone.
     pub fn commands(&self) -> Option<&PeerCommands> {
-        self.commands.as_ref()
+        self.peer.commands.as_ref()
     }
 
     /// Whether the peer can run `C`: its release has the command and, when
     /// the peer listed its commands, the list names it. The arguments of a
     /// call can still use an item the release lacks.
     pub fn supports<C: QapiCommand>(&self) -> bool {
-        Required::of::<C>().refusal(self.version(), self.commands()).is_none()
+        self.peer.refusal(&Required::of::<C>()).is_none()
     }
 
     /// Check that the peer can run every command in `required`, as
@@ -323,7 +303,7 @@ impl Qmp {
     /// # }
     /// ```
     pub fn require(&self, required: &[Required]) -> Result<()> {
-        crate::require(required, self.version(), self.commands())
+        self.peer.require(required)
     }
     /// Number of dispatched requests awaiting a reply, including cancelled
     /// callers.
@@ -374,13 +354,9 @@ impl Qmp {
         cmd: &C,
         duration: Duration,
     ) -> Result<C::Returns> {
-        if !C::sends_success_response(self.version()) {
-            return Err(wire::no_success_response::<C>());
-        }
-        let request =
-            wire::command(cmd, self.version(), self.commands(), false)?;
+        let request = self.peer.command(cmd, false)?;
         let reply = self.dispatch(request, Vec::new(), false, duration).await?;
-        qapi_core::with_version(self.version(), || wire::decode(&reply))
+        self.peer.decode(&reply)
     }
 
     pub async fn execute_oob<C: QapiCommand>(
@@ -395,18 +371,9 @@ impl Qmp {
         cmd: &C,
         duration: Duration,
     ) -> Result<C::Returns> {
-        if !C::allows_oob(self.version()) {
-            return Err(Error::InvalidRequest(
-                InvalidRequestKind::OobNotAllowed { command: C::NAME.into() },
-            ));
-        }
-        if !C::sends_success_response(self.version()) {
-            return Err(wire::no_success_response::<C>());
-        }
-        let request =
-            wire::command(cmd, self.version(), self.commands(), true)?;
+        let request = self.peer.command(cmd, true)?;
         let reply = self.dispatch(request, Vec::new(), true, duration).await?;
-        qapi_core::with_version(self.version(), || wire::decode(&reply))
+        self.peer.decode(&reply)
     }
 
     /// Run the command `name` with `args`, a JSON object (`{}` for none), and
@@ -502,10 +469,9 @@ impl Qmp {
         oob: bool,
         duration: Duration,
     ) -> Result<T> {
-        let request = wire::request(name, args, oob)?;
-        wire::offered(name, self.version(), self.commands())?;
+        let request = self.peer.raw(name, args, oob)?;
         let reply = self.dispatch(request, fds, oob, duration).await?;
-        qapi_core::with_version(self.version(), || wire::decode(&reply))
+        self.peer.decode(&reply)
     }
 
     /// The driver has stopped; wait for the reason it records as it ends.
@@ -533,11 +499,7 @@ impl Qmp {
         if let Some(reason) = self.close_reason() {
             return Err(Error::Disconnected(reason));
         }
-        let deadline = (self.clock)().checked_add(duration).ok_or(
-            Error::InvalidRequest(InvalidRequestKind::TimeoutTooLarge {
-                timeout: duration,
-            }),
-        )?;
+        let deadline = connection::deadline((self.clock)(), duration)?;
         let (waiter, reply) = oneshot::channel();
         let request = Request { json: request, fds, oob, deadline };
         if self.requests.send(Command::Request(request, waiter)).is_err() {
@@ -579,133 +541,37 @@ const BUDGET: usize = 64;
 
 /// The driver: one poll loop over the connection's engine, the handle's
 /// requests, the socket and one timer.
-async fn drive<S: Socket>(
-    mut socket: S,
-    mut inbound: Inbound,
-    mut connection: QmpConnection<Waiter>,
-    mut requests: mpsc::UnboundedReceiver<Command>,
-    events: Events,
-    mut closing: Closing,
-    limit: usize,
-) {
-    let mut sleep: Option<(Instant, Pin<Box<S::Sleep>>)> = None;
-    poll_fn(|cx| {
+struct Driver<S: Socket> {
+    // A driver that is dropped drops its fields in order: the socket closes
+    // before the calls fail and the events end.
+    socket: S,
+    inbound: Inbound,
+    connection: QmpConnection<Waiter>,
+    requests: mpsc::UnboundedReceiver<Command>,
+    events: mpsc::Sender<QmpEvent>,
+    shared: Arc<Shared>,
+    // The deadline that the timer is armed for, and the timer.
+    timer: Option<(Instant, Pin<Box<S::Sleep>>)>,
+}
+
+impl<S: Socket> Driver<S> {
+    /// Run the connection until it closes, and return the reason. Each step
+    /// says whether it made progress. Once none did, the requests, the
+    /// socket and the timer wake the task.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Arc<Error>> {
         for _ in 0..BUDGET {
-            let mut progress = false;
             // A deadline that passed expires first, so that its call reports
             // its own timeout, not the closure that the expiry causes.
-            let now = S::now();
-            if connection.poll_timeout().is_some_and(|deadline| deadline <= now)
-            {
-                connection.handle_timeout(now);
-                progress = true;
+            let mut progress = self.connection.handle_timeout(S::now());
+            progress |= self.take_requests(cx);
+            progress |= self.connection.handle_input(&mut self.inbound);
+            progress |= self.write(cx);
+            progress |= self.read(cx);
+            progress |= self.deliver();
+            if let Some(reason) = self.connection.close_reason() {
+                return Poll::Ready(reason.clone());
             }
-            while connection.close_reason().is_none() {
-                match requests.poll_recv(cx) {
-                    Poll::Ready(Some(Command::Request(request, waiter))) => {
-                        progress = true;
-                        if let Err((waiter, error)) =
-                            connection.submit(request, waiter)
-                        {
-                            let _ = waiter.send(Err(error));
-                        }
-                    }
-                    // A shutdown, or every handle dropped.
-                    Poll::Ready(Some(Command::Shutdown) | None) => {
-                        progress = true;
-                        connection.close(Error::Closed);
-                    }
-                    Poll::Pending => break,
-                }
-            }
-            while connection.close_reason().is_none() {
-                match inbound.frame(limit) {
-                    Ok(Some(frame)) => {
-                        progress = true;
-                        connection.handle_frame(&frame);
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        progress = true;
-                        connection.close(error);
-                    }
-                }
-            }
-            if let Some(transmit) =
-                connection.poll_transmit(S::now(), |waiter| !waiter.is_closed())
-            {
-                match socket.poll_write(cx, transmit.bytes, transmit.fds) {
-                    Poll::Ready(Ok(0)) => {
-                        progress = true;
-                        connection.close(
-                            io::Error::from(io::ErrorKind::WriteZero).into(),
-                        );
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        progress = true;
-                        connection.advance(n);
-                    }
-                    Poll::Ready(Err(error)) => {
-                        progress = true;
-                        connection.close(error.into());
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            if connection.close_reason().is_none() {
-                match socket.poll_read(cx, inbound.space()) {
-                    Poll::Ready(Ok(0)) => {
-                        progress = true;
-                        connection.close(inbound.eof());
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        progress = true;
-                        inbound.filled(n);
-                    }
-                    Poll::Ready(Err(error)) => {
-                        progress = true;
-                        connection.close(error.into());
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            // The depth is current before a caller learns its outcome.
-            closing
-                .shared
-                .depth
-                .store(connection.queue_depth(), Ordering::Relaxed);
-            while let Some(output) = connection.poll_output() {
-                progress = true;
-                match output {
-                    Output::Reply(waiter, result) => {
-                        let _ = waiter.send(result);
-                    }
-                    Output::Event(event) => events.deliver(Some(event)),
-                    Output::EventDropped => events.deliver(None),
-                }
-            }
-            if let Some(reason) = connection.close_reason() {
-                closing.reason = Some(reason.clone());
-                return Poll::Ready(());
-            }
-            match connection.poll_timeout() {
-                Some(deadline) => {
-                    if sleep.as_ref().is_none_or(|(at, _)| *at != deadline) {
-                        sleep = Some((
-                            deadline,
-                            Box::pin(S::sleep_until(deadline)),
-                        ));
-                    }
-                    let (_, timer) =
-                        sleep.as_mut().expect("the timer is armed");
-                    if timer.as_mut().poll(cx).is_ready() {
-                        sleep = None;
-                        connection.handle_timeout(S::now().max(deadline));
-                        progress = true;
-                    }
-                }
-                None => sleep = None,
-            }
+            progress |= self.poll_timer(cx);
             if !progress {
                 return Poll::Pending;
             }
@@ -713,10 +579,358 @@ async fn drive<S: Socket>(
         // The budget is spent: let the executor run its other tasks first.
         cx.waker().wake_by_ref();
         Poll::Pending
-    })
-    .await;
+    }
+
+    /// Take the handle's requests until the connection closes.
+    fn take_requests(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut progress = false;
+        while self.connection.close_reason().is_none()
+            && let Poll::Ready(command) = self.requests.poll_recv(cx)
+        {
+            progress = true;
+            match command {
+                Some(Command::Request(request, waiter)) => {
+                    if let Err((waiter, error)) =
+                        self.connection.submit(request, waiter)
+                    {
+                        let _ = waiter.send(Err(error));
+                    }
+                }
+                // A shutdown, or every handle dropped.
+                Some(Command::Shutdown) | None => {
+                    self.connection.close(Error::Closed);
+                }
+            }
+        }
+        progress
+    }
+
+    /// Write what the connection has for the socket, once.
+    fn write(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(transmit) = self
+            .connection
+            .poll_transmit(S::now(), |waiter| !waiter.is_closed())
+        else {
+            return false;
+        };
+        let Poll::Ready(written) =
+            self.socket.poll_write(cx, transmit.bytes, transmit.fds)
+        else {
+            return false;
+        };
+        match written {
+            Ok(0) => self
+                .connection
+                .close(io::Error::from(io::ErrorKind::WriteZero).into()),
+            Ok(n) => self.connection.advance(n),
+            Err(error) => self.connection.close(error.into()),
+        }
+        true
+    }
+
+    /// Read what the socket has, once, unless the connection closed.
+    fn read(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.connection.close_reason().is_some() {
+            return false;
+        }
+        let Poll::Ready(read) = self.socket.poll_read(cx, self.inbound.space())
+        else {
+            return false;
+        };
+        match read {
+            Ok(0) => self.connection.close(self.inbound.eof()),
+            Ok(n) => self.inbound.filled(n),
+            Err(error) => self.connection.close(error.into()),
+        }
+        true
+    }
+
+    /// Send the outcomes to their callers and queue the events.
+    fn deliver(&mut self) -> bool {
+        // The depth is current before a caller learns its outcome.
+        self.shared
+            .depth
+            .store(self.connection.queue_depth(), Ordering::Relaxed);
+        let mut progress = false;
+        while let Some(output) = self.connection.poll_output() {
+            progress = true;
+            match output {
+                Output::Reply(waiter, result) => {
+                    let _ = waiter.send(result);
+                }
+                Output::Event(event) => self.queue_event(Some(event)),
+                Output::EventDropped => self.queue_event(None),
+            }
+        }
+        progress
+    }
+
+    /// Queue an event, or count it as dropped: one too large to parse
+    /// (`None`), or one that finds the queue full. Dropping the event
+    /// receiver does not close a healthy QMP connection.
+    fn queue_event(&self, event: Option<QmpEvent>) {
+        let dropped = match event {
+            Some(event) => matches!(
+                self.events.try_send(event),
+                Err(mpsc::error::TrySendError::Full(_))
+            ),
+            None => true,
+        };
+        if dropped {
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Arm the timer for the connection's next deadline, and expire that
+    /// deadline once the timer is due.
+    fn poll_timer(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(deadline) = self.connection.poll_timeout() else {
+            self.timer = None;
+            return false;
+        };
+        let (_, sleep) = match &mut self.timer {
+            Some(armed) if armed.0 == deadline => armed,
+            timer => {
+                timer.insert((deadline, Box::pin(S::sleep_until(deadline))))
+            }
+        };
+        if sleep.as_mut().poll(cx).is_pending() {
+            return false;
+        }
+        self.timer = None;
+        self.connection.handle_timeout(S::now().max(deadline))
+    }
+}
+
+/// Run the driver to its end and report the closure.
+async fn drive<S: Socket>(mut driver: Driver<S>, mut closing: Closing) {
+    closing.reason = Some(poll_fn(|cx| driver.poll(cx)).await);
     // The socket closes before the connection is reported closed.
-    drop(socket);
-    drop(events);
+    drop(driver.socket);
+    drop(driver.events);
     drop(closing);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::socket::sealed::Sealed;
+    use std::{
+        cell::Cell,
+        pin::pin,
+        sync::atomic::AtomicBool,
+        task::{Wake, Waker},
+    };
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    thread_local! {
+        /// The time on the clock of the test's socket.
+        static NOW: Cell<Instant> = Cell::new(Instant::now());
+    }
+
+    fn pass(time: Duration) {
+        NOW.set(NOW.get() + time);
+    }
+
+    /// A socket on which every read takes `lasts`. From `arrives` on, it
+    /// finds `input`, or the end of the input if that is empty, and nothing
+    /// before. The socket has room for every write, or for none.
+    struct Scripted {
+        arrives: Instant,
+        input: &'static [u8],
+        lasts: Duration,
+        writable: bool,
+    }
+
+    impl Scripted {
+        /// One whose peer sends nothing for an hour.
+        fn silent(lasts: Duration, writable: bool) -> Self {
+            let arrives = NOW.get() + Duration::from_secs(3600);
+            Self { arrives, input: b"", lasts, writable }
+        }
+    }
+
+    /// Due once the clock says so. It wakes no one: the tests poll.
+    struct Due(Instant);
+
+    impl Future for Due {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            if NOW.get() >= self.0 { Poll::Ready(()) } else { Poll::Pending }
+        }
+    }
+
+    impl Sealed for Scripted {}
+
+    impl Socket for Scripted {
+        type Sleep = Due;
+
+        fn poll_read(
+            &mut self,
+            _: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            pass(self.lasts);
+            if NOW.get() < self.arrives {
+                return Poll::Pending;
+            }
+            buf[..self.input.len()].copy_from_slice(self.input);
+            Poll::Ready(Ok(self.input.len()))
+        }
+
+        fn poll_write(
+            &mut self,
+            _: &mut Context<'_>,
+            buf: &[u8],
+            _: &[OwnedFd],
+        ) -> Poll<io::Result<usize>> {
+            if self.writable {
+                Poll::Ready(Ok(buf.len()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn now() -> Instant {
+            NOW.get()
+        }
+
+        fn sleep_until(deadline: Instant) -> Due {
+            Due(deadline)
+        }
+    }
+
+    /// The running driver of `socket`, with the sender of its requests and
+    /// the receiver of its events.
+    fn driver(
+        socket: Scripted,
+    ) -> (
+        impl Future<Output = ()>,
+        mpsc::UnboundedSender<Command>,
+        mpsc::Receiver<QmpEvent>,
+    ) {
+        let options = ClientOptions::default();
+        let shared = Arc::new(Shared::default());
+        let (events, event_rx) = mpsc::channel(options.event_capacity);
+        let (request_tx, requests) = mpsc::unbounded_channel();
+        let (closed, _) = watch::channel(None);
+        let closing = Closing { closed, shared: shared.clone(), reason: None };
+        let driver = Driver {
+            socket,
+            inbound: Inbound::new(),
+            connection: QmpConnection::new(&options, false, Vec::new()),
+            requests,
+            events,
+            shared,
+            timer: None,
+        };
+        (drive(driver, closing), request_tx, event_rx)
+    }
+
+    /// Send a request whose deadline is `after` now, and return where its
+    /// outcome arrives.
+    fn request(
+        requests: &mpsc::UnboundedSender<Command>,
+        after: Duration,
+    ) -> oneshot::Receiver<Result<Box<RawValue>>> {
+        let (waiter, outcome) = oneshot::channel();
+        let request = Request {
+            json: json!({"execute": "slow"}),
+            fds: Vec::new(),
+            oob: false,
+            deadline: NOW.get() + after,
+        };
+        assert!(requests.send(Command::Request(request, waiter)).is_ok());
+        outcome
+    }
+
+    // The deadline passes after the step that expires it, in a round of the
+    // poll that does nothing else. Its timer is due at once and wakes no
+    // one, so this poll has to act on it, or the call waits for whatever
+    // wakes the driver next.
+    #[test]
+    fn a_deadline_that_passes_during_a_poll_expires_in_that_poll() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let lasts = Duration::from_secs(2);
+        // Within the second round: the first one takes the request.
+        let soon = Duration::from_secs(3);
+
+        let (run, requests, _events) = driver(Scripted::silent(lasts, true));
+        let mut dispatched = request(&requests, soon);
+        assert!(pin!(run).poll(&mut cx).is_ready());
+        assert!(matches!(
+            dispatched.try_recv(),
+            Ok(Err(Error::Timeout { phase: TimeoutPhase::AfterDispatch }))
+        ));
+
+        // The first request's frame waits for the socket, and the second
+        // for that frame.
+        let (run, requests, _events) = driver(Scripted::silent(lasts, false));
+        let mut writing = request(&requests, Duration::from_secs(3600));
+        let mut queued = request(&requests, soon);
+        let mut run = pin!(run);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            queued.try_recv(),
+            Ok(Err(Error::Timeout { phase: TimeoutPhase::BeforeDispatch }))
+        ));
+        assert!(matches!(writing.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    // A busy machine can run the driver late, when a call's deadline has
+    // passed and the peer has hung up.
+    #[test]
+    fn a_late_driver_expires_a_deadline_before_it_finds_the_end_of_the_input() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let second = Duration::from_secs(1);
+        let (run, requests, _events) = driver(Scripted {
+            arrives: NOW.get() + second,
+            input: b"",
+            lasts: Duration::ZERO,
+            writable: true,
+        });
+        let mut expired = request(&requests, second);
+        let mut other = request(&requests, 3 * second);
+        let mut run = pin!(run);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        pass(2 * second);
+        assert!(run.poll(&mut cx).is_ready());
+        assert!(matches!(
+            expired.try_recv(),
+            Ok(Err(Error::Timeout { phase: TimeoutPhase::AfterDispatch }))
+        ));
+        assert!(matches!(
+            other.try_recv(),
+            Ok(Err(Error::Disconnected(reason)))
+                if matches!(*reason, Error::Timeout { .. })
+        ));
+    }
+
+    /// Whether the waker was woken.
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // The socket always has input, so nothing else would wake the driver.
+    #[test]
+    fn a_poll_that_spends_its_budget_wakes_the_task_again() {
+        let (run, _requests, mut events) = driver(Scripted {
+            arrives: NOW.get(),
+            input: b"{\"event\": \"TICK\", \"timestamp\": {\"seconds\": 0, \"microseconds\": 0}}\n",
+            lasts: Duration::ZERO,
+            writable: true,
+        });
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(pin!(run).poll(&mut cx).is_pending());
+        assert_eq!(events.try_recv().unwrap().event, "TICK");
+        assert!(woken.0.load(Ordering::Relaxed));
+    }
 }

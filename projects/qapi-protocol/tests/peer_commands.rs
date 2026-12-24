@@ -5,7 +5,9 @@ mod support;
 
 use qapi::{
     commands::{QueryBlock, QueryStatus, QueryYank},
-    qga::commands::{GuestFsfreezeStatusCommand, GuestGetTime, GuestPing},
+    qga::commands::{
+        GuestFsfreezeStatusCommand, GuestGetTime, GuestPing, GuestShutdown,
+    },
 };
 use qapi_protocol::{
     ClientOptions, Error, MissingCommand, ProtocolViolation, Qmp, QmpEvents,
@@ -24,6 +26,28 @@ impl qapi::QapiCommand for FutureCommand {
     type Returns = ();
     const NAME: &'static str = "x-future";
     const AVAILABLE_SINCE: (u32, u32, u32) = (12, 0, 0);
+}
+
+/// A command that does not serialize, whose flags and first release a test
+/// chooses.
+struct Broken<const OOB: bool, const REPLY: bool, const MAJOR: u32>;
+
+impl<const OOB: bool, const REPLY: bool, const MAJOR: u32> serde::Serialize
+    for Broken<OOB, REPLY, MAJOR>
+{
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("broken"))
+    }
+}
+
+impl<const OOB: bool, const REPLY: bool, const MAJOR: u32> qapi::QapiCommand
+    for Broken<OOB, REPLY, MAJOR>
+{
+    type Returns = ();
+    const NAME: &'static str = "x-broken";
+    const ALLOW_OOB: bool = OOB;
+    const SUCCESS_RESPONSE: bool = REPLY;
+    const AVAILABLE_SINCE: (u32, u32, u32) = (MAJOR, 0, 0);
 }
 
 /// A client of a mock QEMU 11.1.3 that answers `query-commands` with
@@ -125,6 +149,37 @@ async fn the_release_decides_before_the_list() {
     assert!(client.supports::<QueryStatus>());
     assert!(!client.supports::<QueryBlock>());
     assert!(!client.supports::<FutureCommand>());
+}
+
+#[tokio::test]
+async fn a_call_reports_the_first_check_that_refuses_it() {
+    let (client, _events, _peer) = offering(&["query-status"]).await;
+    let (listed, _more_events, _other_peer) = offering(&["x-broken"]).await;
+    // Each call also fails the checks that come after the one it reports.
+    let refusals = [
+        client.execute_oob(&Broken::<false, false, 12>).await,
+        client.execute_oob(&Broken::<true, false, 12>).await,
+        client.execute_oob(&Broken::<true, true, 12>).await,
+        client.execute_oob(&Broken::<true, true, 11>).await,
+        listed.execute_oob(&Broken::<true, true, 11>).await,
+        client.execute_raw("", json!([])).await,
+        client.execute_raw("stop", json!([])).await,
+        client.execute_raw("stop", json!({})).await,
+    ]
+    .map(|refused| refused.unwrap_err().to_string());
+    assert_eq!(
+        refusals,
+        [
+            "invalid request: x-broken does not allow OOB execution",
+            "invalid request: x-broken does not send a success response; send it with send_no_response",
+            "x-broken is not available in QEMU 11.1.3: that release does not have it",
+            "x-broken is not available in QEMU 11.1.3: the peer does not offer it",
+            "cannot encode the request: broken",
+            "invalid request: the command name is empty",
+            "invalid request: the arguments of stop must be a JSON object",
+            "stop is not available in QEMU 11.1.3: the peer does not offer it",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -326,6 +381,11 @@ async fn a_guest_agent_refuses_what_guest_info_lists_as_disabled_or_omits() {
     assert_eq!(
         unavailable(client.execute(&GuestGetTime::default()).await),
         ("guest-get-time".to_owned(), Unavailability::NotOffered)
+    );
+    // No reply would tell that the agent refused this one.
+    assert_eq!(
+        unavailable(client.send_no_response(&GuestShutdown::default()).await),
+        ("guest-shutdown".to_owned(), Unavailability::NotOffered)
     );
     assert!(client.supports::<GuestPing>());
     assert!(!client.supports::<GuestFsfreezeStatusCommand>());

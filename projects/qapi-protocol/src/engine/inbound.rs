@@ -14,6 +14,23 @@ pub(crate) enum SyncLine {
     Bare(Vec<u8>),
 }
 
+/// Where the scan for a message's end is: outside every string, in one, or
+/// behind a backslash in one.
+enum Scan {
+    Structure,
+    String,
+    Escape,
+}
+
+/// The current line of the guest agent handshake: without a sentinel, after
+/// one, or dropped as too long.
+#[derive(PartialEq)]
+enum Line {
+    Bare,
+    Sentineled,
+    Overlong,
+}
+
 /// The bytes read from a peer, and the messages among them.
 ///
 /// A client reads into [`space`](Self::space), records the count with
@@ -31,12 +48,8 @@ pub(crate) struct Inbound {
     end: usize,
     partial: Vec<u8>,
     depth: usize,
-    in_string: bool,
-    escaped: bool,
-    // The guest agent handshake's scan: whether a sentinel began the
-    // current line, and whether the line is being dropped as too long.
-    sentinel: bool,
-    skipping: bool,
+    scan: Scan,
+    line: Line,
 }
 
 impl Inbound {
@@ -47,10 +60,8 @@ impl Inbound {
             end: 0,
             partial: Vec::new(),
             depth: 0,
-            in_string: false,
-            escaped: false,
-            sentinel: false,
-            skipping: false,
+            scan: Scan::Structure,
+            line: Line::Bare,
         }
     }
 
@@ -85,10 +96,8 @@ impl Inbound {
     pub fn reset(&mut self) {
         self.partial.clear();
         self.depth = 0;
-        self.in_string = false;
-        self.escaped = false;
-        self.sentinel = false;
-        self.skipping = false;
+        self.scan = Scan::Structure;
+        self.line = Line::Bare;
     }
 
     /// The next message of at most `limit` JSON bytes, without its line
@@ -98,40 +107,38 @@ impl Inbound {
         while self.start < self.end {
             let input = &self.buf[self.start..self.end];
             // Locate the terminator without reparsing an ever-growing prefix.
-            // A string's body, which can be megabytes of base64, is skipped
-            // to its next quote or backslash at once.
             let mut end = None;
             let mut index = 0;
             while index < input.len() {
-                if self.in_string {
-                    if self.escaped {
-                        self.escaped = false;
-                        index += 1;
-                        continue;
+                match self.scan {
+                    Scan::Structure => match input[index] {
+                        b'\n' if self.depth == 0 => {
+                            end = Some(index);
+                            break;
+                        }
+                        b'"' => self.scan = Scan::String,
+                        b'{' | b'[' => self.depth += 1,
+                        b'}' | b']' => {
+                            self.depth = self.depth.saturating_sub(1);
+                        }
+                        _ => {}
+                    },
+                    // A string's body, which can be megabytes of base64, is
+                    // skipped to its next quote or backslash at once.
+                    Scan::String => {
+                        let Some(offset) =
+                            memchr::memchr2(b'"', b'\\', &input[index..])
+                        else {
+                            break;
+                        };
+                        index += offset;
+                        self.scan = if input[index] == b'"' {
+                            Scan::Structure
+                        } else {
+                            Scan::Escape
+                        };
                     }
-                    let Some(offset) =
-                        memchr::memchr2(b'"', b'\\', &input[index..])
-                    else {
-                        break;
-                    };
-                    index += offset;
-                    if input[index] == b'\\' {
-                        self.escaped = true;
-                    } else {
-                        self.in_string = false;
-                    }
-                    index += 1;
-                    continue;
-                }
-                match input[index] {
-                    b'\n' if self.depth == 0 => {
-                        end = Some(index);
-                        break;
-                    }
-                    b'"' => self.in_string = true,
-                    b'{' | b'[' => self.depth += 1,
-                    b'}' | b']' => self.depth = self.depth.saturating_sub(1),
-                    _ => {}
+                    Scan::Escape => self.scan = Scan::String,
                 }
                 index += 1;
             }
@@ -151,7 +158,6 @@ impl Inbound {
                 if self.partial.len() > limit {
                     return Err(Error::MessageTooLarge { limit });
                 }
-                self.escaped = false;
                 let bytes = std::mem::take(&mut self.partial);
                 if bytes.iter().all(u8::is_ascii_whitespace) {
                     continue;
@@ -175,24 +181,24 @@ impl Inbound {
             match byte {
                 0xff => {
                     self.partial.clear();
-                    self.sentinel = true;
-                    self.skipping = false;
+                    self.line = Line::Sentineled;
                 }
                 b'\n' => {
                     let line = std::mem::take(&mut self.partial);
-                    let skipped = std::mem::take(&mut self.skipping);
-                    if std::mem::take(&mut self.sentinel) {
-                        return Some(SyncLine::Sentineled(line));
-                    }
-                    if !skipped && !line.is_empty() {
-                        return Some(SyncLine::Bare(line));
+                    match std::mem::replace(&mut self.line, Line::Bare) {
+                        Line::Sentineled => {
+                            return Some(SyncLine::Sentineled(line));
+                        }
+                        Line::Bare if !line.is_empty() => {
+                            return Some(SyncLine::Bare(line));
+                        }
+                        Line::Bare | Line::Overlong => {}
                     }
                 }
-                _ if self.skipping => {}
+                _ if self.line == Line::Overlong => {}
                 _ if self.partial.len() >= limit => {
                     self.partial.clear();
-                    self.sentinel = false;
-                    self.skipping = true;
+                    self.line = Line::Overlong;
                 }
                 _ => self.partial.push(byte),
             }
@@ -413,6 +419,20 @@ mod tests {
         assert!(matches!(
             inbound.sync_line(64),
             Some(SyncLine::Sentineled(line)) if line == b"{\"b\":1}"
+        ));
+        // Neither the string and the nesting it ended in, nor the sentinel
+        // that came before it, count for what follows.
+        feed(&mut inbound, b"{\"a\": [\"\\");
+        assert!(inbound.frame(64).unwrap().is_none());
+        inbound.reset();
+        feed(&mut inbound, b"{\"b\":1}\n\xff{\"c\"");
+        assert_eq!(inbound.frame(64).unwrap().unwrap(), b"{\"b\":1}");
+        assert!(inbound.sync_line(64).is_none());
+        inbound.reset();
+        feed(&mut inbound, b"{\"d\":1}\n");
+        assert!(matches!(
+            inbound.sync_line(64),
+            Some(SyncLine::Bare(line)) if line == b"{\"d\":1}"
         ));
     }
 

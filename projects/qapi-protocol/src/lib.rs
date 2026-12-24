@@ -34,6 +34,8 @@ mod engine;
 mod framing;
 #[cfg(any(feature = "tokio", feature = "async-io", feature = "blocking"))]
 mod os;
+#[cfg(any(feature = "tokio", feature = "async-io", feature = "blocking"))]
+mod peer;
 #[cfg(any(feature = "tokio", feature = "async-io"))]
 pub mod qga;
 #[cfg(any(feature = "tokio", feature = "async-io"))]
@@ -420,18 +422,6 @@ impl PeerCommands {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.enabled.iter().map(String::as_str)
     }
-
-    /// Why the peer cannot run `name`, if it cannot.
-    #[cfg(any(feature = "tokio", feature = "async-io", feature = "blocking"))]
-    pub(crate) fn refusal(&self, name: &str) -> Option<Unavailability> {
-        if self.offers(name) {
-            None
-        } else if self.is_disabled(name) {
-            Some(Unavailability::Disabled)
-        } else {
-            Some(Unavailability::NotOffered)
-        }
-    }
 }
 
 /// A command that an application needs, for [`Qmp::require`] and
@@ -463,46 +453,6 @@ impl Required {
     /// The command's name on the wire.
     pub fn name(&self) -> &'static str {
         self.name
-    }
-
-    /// Why a peer of `version`, with the command list `peer` if it gave
-    /// one, cannot run the command: its release first, then its list.
-    #[cfg(any(feature = "tokio", feature = "async-io", feature = "blocking"))]
-    pub(crate) fn refusal(
-        &self,
-        version: (u32, u32, u32),
-        peer: Option<&PeerCommands>,
-    ) -> Option<Unavailability> {
-        if version < self.since
-            || self.removed.is_some_and(|removed| version >= removed)
-        {
-            return Some(Unavailability::Release);
-        }
-        peer.and_then(|peer| peer.refusal(self.name))
-    }
-}
-
-/// Check every command of `required` against a peer, and list all those it
-/// cannot run.
-#[cfg(any(feature = "tokio", feature = "async-io", feature = "blocking"))]
-pub(crate) fn require(
-    required: &[Required],
-    version: (u32, u32, u32),
-    peer: Option<&PeerCommands>,
-) -> Result<()> {
-    let missing: Vec<MissingCommand> = required
-        .iter()
-        .filter_map(|command| {
-            command.refusal(version, peer).map(|reason| MissingCommand {
-                name: command.name.into(),
-                reason,
-            })
-        })
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::MissingCommands { version, missing })
     }
 }
 

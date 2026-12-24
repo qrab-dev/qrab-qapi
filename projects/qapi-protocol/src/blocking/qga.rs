@@ -1,12 +1,12 @@
 use super::Channel;
 use crate::{
-    ClientOptions, Error, InvalidRequestKind, PeerCommands, Required, Result,
-    TimeoutPhase,
+    ClientOptions, Error, PeerCommands, Required, Result, TimeoutPhase,
     engine::{
         self,
         qga::{QgaCall, QgaHandshake},
     },
-    os, wire,
+    os,
+    peer::Peer,
 };
 use qapi_core::QapiCommand;
 use serde::de::DeserializeOwned;
@@ -23,8 +23,7 @@ use std::{os::unix::net::UnixStream, path::Path, time::Instant};
 /// closes the socket, since a late reply could be mistaken for the next
 /// command's: connect again, which synchronizes again.
 pub struct Qga {
-    version: (u32, u32, u32),
-    commands: Option<PeerCommands>,
+    peer: Peer,
     options: ClientOptions,
     channel: Option<Channel>,
 }
@@ -32,7 +31,7 @@ pub struct Qga {
 impl std::fmt::Debug for Qga {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Qga")
-            .field("version", &self.version)
+            .field("version", &self.version())
             .field("closed", &self.is_closed())
             .finish()
     }
@@ -94,12 +93,11 @@ impl Qga {
                 handshake.handle_frame(&frame)?;
             }
         }
-        let (version, commands) = handshake.finish();
-        Ok(Self { version, commands, options, channel: Some(channel) })
+        Ok(Self { peer: handshake.finish(), options, channel: Some(channel) })
     }
 
     pub fn version(&self) -> (u32, u32, u32) {
-        self.version
+        self.peer.version
     }
 
     /// The commands the agent listed in the `guest-info` that the client
@@ -108,20 +106,20 @@ impl Qga {
     /// commands; the calls are then checked against the agent's release
     /// alone.
     pub fn commands(&self) -> Option<&PeerCommands> {
-        self.commands.as_ref()
+        self.peer.commands.as_ref()
     }
 
     /// Whether the agent can run `C`: its release has the command and, when
     /// the agent listed its commands, it lists it as enabled.
     pub fn supports<C: QapiCommand>(&self) -> bool {
-        Required::of::<C>().refusal(self.version, self.commands()).is_none()
+        self.peer.refusal(&Required::of::<C>()).is_none()
     }
 
     /// Check that the agent can run every command in `required`, as
     /// [`supports`](Self::supports) does, without sending anything. The
     /// error lists all those it cannot run.
     pub fn require(&self, required: &[Required]) -> Result<()> {
-        crate::require(required, self.version, self.commands())
+        self.peer.require(required)
     }
     pub fn is_closed(&self) -> bool {
         self.channel.is_none()
@@ -146,10 +144,7 @@ impl Qga {
         cmd: &C,
         max_reply_bytes: usize,
     ) -> Result<C::Returns> {
-        if !C::sends_success_response(self.version) {
-            return Err(wire::no_success_response::<C>());
-        }
-        let request = wire::command(cmd, self.version, self.commands(), false)?;
+        let request = self.peer.command(cmd, false)?;
         self.call(request, max_reply_bytes)
     }
 
@@ -163,8 +158,7 @@ impl Qga {
         name: &str,
         args: Value,
     ) -> Result<T> {
-        let request = wire::request(name, args, false)?;
-        wire::offered(name, self.version, self.commands())?;
+        let request = self.peer.raw(name, args, false)?;
         self.call(request, self.options.max_message_bytes)
     }
 
@@ -202,16 +196,12 @@ impl Qga {
         };
         let Some(reply) = reply else {
             let (error, aligned) = call.timeout();
-            if aligned {
-                self.channel = Some(channel);
-            }
+            self.channel = aligned.then_some(channel);
             return Err(error);
         };
         let (raw, aligned) = engine::qga::reply(&reply);
-        if aligned {
-            self.channel = Some(channel);
-        }
-        qapi_core::with_version(self.version, || wire::decode(raw?))
+        self.channel = aligned.then_some(channel);
+        self.peer.decode(raw?)
     }
 
     /// Send an explicitly response-less command and close the connection.
@@ -222,12 +212,7 @@ impl Qga {
         &mut self,
         cmd: &C,
     ) -> Result<()> {
-        if C::sends_success_response(self.version) {
-            return Err(Error::InvalidRequest(
-                InvalidRequestKind::HasResponse { command: C::NAME.into() },
-            ));
-        }
-        let request = wire::command(cmd, self.version, self.commands(), false)?;
+        let request = self.peer.command_without_reply(cmd)?;
         let mut call =
             QgaCall::without_reply(&request, self.options.max_message_bytes)?;
         let (channel, deadline) = self.begin()?;
@@ -235,9 +220,7 @@ impl Qga {
             return Ok(());
         }
         let (error, aligned) = call.timeout();
-        if aligned {
-            self.channel = Some(channel);
-        }
+        self.channel = aligned.then_some(channel);
         Err(error)
     }
 }

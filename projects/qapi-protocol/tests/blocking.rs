@@ -3,7 +3,9 @@
 mod support;
 use qapi::{
     commands::{QueryStatus, Stop},
-    qga::commands::{GuestExecCommand, GuestPing, GuestShutdown},
+    qga::commands::{
+        GuestExecCommand, GuestPing, GuestShutdown, GuestSuspendRam,
+    },
 };
 use qapi_protocol::{
     ClientOptions, Error, InvalidRequestKind, ProtocolViolation, Required,
@@ -14,7 +16,7 @@ use qapi_protocol::{
 use serde_json::{Value, json};
 use std::{
     future::Future,
-    io::Write,
+    io::{ErrorKind, Write},
     os::unix::net::{UnixListener, UnixStream},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -39,15 +41,18 @@ where
     F: FnOnce(QgaSession) -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
 {
-    let info = json!({"version": "11.1.3", "supported_commands": [
+    let (stream, peer) = support::qga_peer(agent_info(), script);
+    (Qga::from_stream_with_options(stream, options).unwrap(), peer)
+}
+
+fn agent_info() -> Value {
+    json!({"version": "11.1.3", "supported_commands": [
         {"name": "guest-info", "enabled": true, "success-response": true},
         {"name": "guest-ping", "enabled": true, "success-response": true},
         {"name": "guest-file-read", "enabled": true, "success-response": true},
         {"name": "guest-shutdown", "enabled": true, "success-response": false},
         {"name": "guest-exec", "enabled": false, "success-response": true},
-    ]});
-    let (stream, peer) = support::qga_peer(info, script);
-    (Qga::from_stream_with_options(stream, options).unwrap(), peer)
+    ]})
 }
 
 /// The end of the input, which a mock sees once its client closed.
@@ -217,6 +222,11 @@ fn waiting_for_an_event_ends_at_its_timeout_or_at_the_closure() {
         Err(Error::Disconnected(reason)) if matches!(*reason, Error::Closed)
     ));
     assert!(qmp.is_closed());
+    // A loop that polls without waiting learns of the closure as well.
+    assert!(matches!(
+        qmp.wait_event(Duration::ZERO),
+        Err(Error::Disconnected(_))
+    ));
     assert!(qmp.try_event().is_none());
     assert!(matches!(
         qmp.execute(&QueryStatus::default()),
@@ -603,6 +613,17 @@ fn a_guest_agent_command_that_is_disabled_fails_before_anything_is_sent() {
         qga.send_no_response(&GuestPing::default()),
         Err(Error::InvalidRequest(InvalidRequestKind::HasResponse { .. }))
     ));
+    // No reply would tell that the agent refused this one.
+    assert!(matches!(
+        qga.send_no_response(&GuestSuspendRam::default()),
+        Err(Error::Unavailable { reason: Unavailability::NotOffered, .. })
+    ));
+    let mut large = GuestShutdown::default();
+    large.mode = Some("x".repeat(ClientOptions::default().max_message_bytes));
+    assert!(matches!(
+        qga.send_no_response(&large),
+        Err(Error::InvalidRequest(InvalidRequestKind::RequestTooLarge { .. }))
+    ));
     assert!(matches!(
         qga.execute_with_reply_limit(&GuestPing::default(), 0),
         Err(Error::InvalidRequest(InvalidRequestKind::ZeroReplyLimit))
@@ -630,6 +651,100 @@ fn a_guest_agent_call_that_times_out_closes_the_session() {
     assert!(start.elapsed() >= Duration::from_millis(50));
     assert!(qga.is_closed());
     assert!(matches!(qga.execute(&GuestPing::default()), Err(Error::Closed)));
+    peer.join().unwrap();
+}
+
+/// A guest agent client whose peer reads nothing more until the sender is
+/// dropped, with a second handle on the client's socket.
+fn stalled_qga()
+-> (Qga, UnixStream, tokio::sync::oneshot::Sender<()>, JoinHandle<()>) {
+    let (stalled, until) = tokio::sync::oneshot::channel();
+    let (stream, peer) =
+        support::qga_peer(agent_info(), |session| async move {
+            let _ = until.await;
+            drop(session);
+        });
+    let handle = stream.try_clone().unwrap();
+    let options = ClientOptions::default()
+        .with_command_timeout(Duration::from_millis(50));
+    let qga = Qga::from_stream_with_options(stream, options).unwrap();
+    (qga, handle, stalled, peer)
+}
+
+#[test]
+fn a_guest_agent_call_that_times_out_unsent_keeps_the_session() {
+    let (mut qga, mut socket, stalled, peer) = stalled_qga();
+    // Spaces, which are whitespace before the next request, leave the client
+    // no room to send.
+    loop {
+        match socket.write(&[b' '; 4096]) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(matches!(
+        qga.execute(&GuestPing::default()),
+        Err(Error::Timeout { phase: TimeoutPhase::BeforeDispatch, .. })
+    ));
+    assert!(!qga.is_closed());
+    assert!(matches!(
+        qga.send_no_response(&GuestShutdown::default()),
+        Err(Error::Timeout { phase: TimeoutPhase::BeforeDispatch, .. })
+    ));
+    assert!(!qga.is_closed());
+    drop(stalled);
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_guest_agent_call_that_times_out_half_sent_closes_the_session() {
+    let large = "x".repeat(4 * 1024 * 1024);
+    let (mut qga, _socket, stalled, peer) = stalled_qga();
+    assert!(matches!(
+        qga.execute_raw::<Value>("guest-ping", json!({"data": large})),
+        Err(Error::Timeout { phase: TimeoutPhase::AfterDispatch, .. })
+    ));
+    assert!(qga.is_closed());
+    drop(stalled);
+    peer.join().unwrap();
+
+    let (mut qga, _socket, stalled, peer) = stalled_qga();
+    let mut shutdown = GuestShutdown::default();
+    shutdown.mode = Some(large);
+    assert!(matches!(
+        qga.send_no_response(&shutdown),
+        Err(Error::Timeout { phase: TimeoutPhase::AfterDispatch, .. })
+    ));
+    assert!(qga.is_closed());
+    drop(stalled);
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_guest_agent_reply_that_is_not_a_valid_response_closes_the_session() {
+    let (stream, peer) = support::peer(|stream| async move {
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        assert_eq!(read.read_u8().await.unwrap(), 0xff);
+        let sync = support::read(&mut read).await;
+        write.write_all(&[0xff]).await.unwrap();
+        support::write(&mut write, json!({"return": sync["arguments"]["id"]}))
+            .await;
+        assert_eq!(support::read(&mut read).await["execute"], "guest-info");
+        support::write(&mut write, json!({"return": {"version": "11.1.3"}}))
+            .await;
+        assert_eq!(support::read(&mut read).await["execute"], "guest-ping");
+        support::write(&mut write, json!({"neither": 1})).await;
+        let mut byte = [0];
+        assert_eq!(read.read(&mut byte).await.unwrap(), 0);
+    });
+    let mut qga = Qga::from_stream(stream).unwrap();
+    assert!(matches!(
+        qga.execute(&GuestPing::default()),
+        Err(Error::Protocol(ProtocolViolation::ResponseShape))
+    ));
+    assert!(qga.is_closed());
     peer.join().unwrap();
 }
 

@@ -33,6 +33,7 @@ async fn timed_out_response_closes_session_and_cannot_be_reused() {
 #[tokio::test]
 async fn cancelling_a_partially_read_response_closes_session() {
     let (client, peer) = UnixStream::pair().unwrap();
+    let (written, partial_reply) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (read, mut write) = peer.into_split();
         let mut read = BufReader::new(read);
@@ -49,18 +50,22 @@ async fn cancelling_a_partially_read_response_closes_session() {
         .await;
         support::read(&mut read).await;
         write.write_all(b"{\"return\":").await.unwrap();
+        written.send(()).unwrap();
         let mut byte = [0u8];
         assert_eq!(read.read(&mut byte).await.unwrap(), 0);
     });
     let mut client = Qga::from_stream(client).await.unwrap();
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(30),
-            client.execute(&qapi::qga::commands::GuestPing::default())
-        )
-        .await
-        .is_err()
-    );
+    let ping = qapi::qga::commands::GuestPing::default();
+    tokio::select! {
+        result = client.execute(&ping) => {
+            panic!("{result:?}");
+        }
+        () = async {
+            partial_reply.await.unwrap();
+            // Time for the client to read it.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        } => {}
+    }
     assert!(client.is_closed());
     server.await.unwrap();
 }
@@ -198,6 +203,13 @@ async fn response_less_shutdown_is_an_explicit_delivery_only_operation() {
         Err(Error::InvalidRequest(InvalidRequestKind::NoSuccessResponse { ref command, .. }))
             if command == "guest-shutdown"
     ));
+    let mut large = qapi::qga::commands::GuestShutdown::default();
+    large.mode = Some("x".repeat(ClientOptions::default().max_message_bytes));
+    assert!(matches!(
+        client.send_no_response(&large).await,
+        Err(Error::InvalidRequest(InvalidRequestKind::RequestTooLarge { .. }))
+    ));
+    assert!(!client.is_closed(), "nothing was sent");
     client.send_no_response(&command).await.unwrap();
     assert!(client.is_closed());
     assert_eq!(peer.recv_command().await.unwrap().0, "guest-shutdown");
@@ -208,12 +220,21 @@ async fn response_less_shutdown_is_an_explicit_delivery_only_operation() {
 async fn write_backpressure_is_inside_the_command_deadline() {
     let options = ClientOptions::default()
         .with_command_timeout(Duration::from_millis(30));
-    let (mut client, _peer) = support::qga(options).await;
+    let (mut client, _peer) = support::qga(options.clone()).await;
     let result = client
         .execute_raw::<Value>("big", json!({"data":"x".repeat(4*1024*1024)}))
         .await;
     assert!(matches!(
         result,
+        Err(Error::Timeout { phase: TimeoutPhase::AfterDispatch, .. })
+    ));
+    assert!(client.is_closed());
+    // A command without a reply leaves a part of itself behind as well.
+    let (mut client, _peer) = support::qga(options).await;
+    let mut shutdown = qapi::qga::commands::GuestShutdown::default();
+    shutdown.mode = Some("x".repeat(4 * 1024 * 1024));
+    assert!(matches!(
+        client.send_no_response(&shutdown).await,
         Err(Error::Timeout { phase: TimeoutPhase::AfterDispatch, .. })
     ));
     assert!(client.is_closed());
@@ -436,6 +457,12 @@ async fn a_timeout_before_any_byte_is_written_keeps_the_session() {
     }
     assert!(matches!(
         client.execute(&qapi::qga::commands::GuestPing::default()).await,
+        Err(Error::Timeout { phase: TimeoutPhase::BeforeDispatch, .. })
+    ));
+    assert!(!client.is_closed());
+    let shutdown = qapi::qga::commands::GuestShutdown::default();
+    assert!(matches!(
+        client.send_no_response(&shutdown).await,
         Err(Error::Timeout { phase: TimeoutPhase::BeforeDispatch, .. })
     ));
     assert!(!client.is_closed());
