@@ -20,10 +20,12 @@ use smol::{
     stream::StreamExt,
 };
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     io::Write,
     os::unix::net::{UnixListener, UnixStream},
+    pin::pin,
     sync::Arc,
+    task::Poll,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -350,6 +352,43 @@ fn a_peer_that_closes_inside_a_reply_fails_the_call_with_the_truncation() {
                 if matches!(*reason, Error::Protocol(ProtocolViolation::Truncated))
         ));
         joined(peer).await;
+    });
+}
+
+// As with tokio, whose socket finds what arrived in another way.
+#[test]
+fn a_failed_write_loses_no_reply_and_no_event_that_arrived() {
+    run(|_| async move {
+        let (answer, answers) = tokio::sync::oneshot::channel();
+        let (qmp, mut events, driver, peer) =
+            qmp(ClientOptions::default(), |mut session| async move {
+                assert_eq!(session.recv_command().await.unwrap().0, "quit");
+                answers.await.unwrap();
+                session.send_return(json!({})).await.unwrap();
+                session.send_event("SHUTDOWN", json!({})).await.unwrap();
+            })
+            .await;
+        let mut driver = pin!(driver);
+        let mut quit = pin!(qmp.execute_raw::<Value>("quit", json!({})));
+        // One turn of the driver sends `quit`. The next one comes after the
+        // peer answered and hung up, and another call was made.
+        poll_fn(|cx| {
+            assert!(quit.as_mut().poll(cx).is_pending());
+            assert!(driver.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        answer.send(()).unwrap();
+        joined(peer).await;
+        let status = qmp.execute_raw::<Value>("query-status", json!({}));
+        let (status, ()) = zip(status, driver).await;
+        assert_eq!(quit.await.unwrap(), json!({}));
+        assert_eq!(events.try_recv().unwrap().event, "SHUTDOWN");
+        assert!(matches!(
+            status,
+            Err(Error::Disconnected(reason))
+                if matches!(*reason, Error::Closed)
+        ));
     });
 }
 

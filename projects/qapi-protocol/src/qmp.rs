@@ -18,7 +18,7 @@ use std::{
     future::{Future, poll_fn},
     io,
     os::fd::OwnedFd,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -236,10 +236,14 @@ impl Qmp {
         let (event_tx, event_rx) = mpsc::channel(options.event_capacity);
         let (requests, request_rx) = mpsc::unbounded_channel();
         let (closed_tx, closed) = watch::channel(None);
+        let closing =
+            Closing { closed: closed_tx, shared: shared.clone(), reason: None };
         let driver = Driver {
             socket,
+            closing,
             inbound,
             connection: QmpConnection::new(&options, oob, Vec::new()),
+            failed: Vec::new(),
             requests: request_rx,
             events: event_tx,
             shared: shared.clone(),
@@ -249,8 +253,6 @@ impl Qmp {
         for event in early {
             driver.queue_event(Some(event));
         }
-        let closing =
-            Closing { closed: closed_tx, shared: shared.clone(), reason: None };
         let qmp = Self {
             greeting,
             peer,
@@ -261,7 +263,7 @@ impl Qmp {
             shared,
             clock: S::now,
         };
-        let driver = QmpDriver(Box::pin(drive(driver, closing)));
+        let driver = QmpDriver(Box::pin(drive(driver)));
         Ok((qmp, QmpEvents { rx: event_rx }, driver))
     }
 
@@ -313,14 +315,20 @@ impl Qmp {
     pub fn dropped_events(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
     }
+    /// Whether the connection is closed. It is by the time a call fails with
+    /// [`Error::Disconnected`] or a timeout after dispatch, and by the time
+    /// the events end, so this tells whether to reconnect.
     pub fn is_closed(&self) -> bool {
         self.closed.borrow().is_some()
     }
+    /// Why the connection closed, once [`is_closed`](Self::is_closed).
     pub fn close_reason(&self) -> Option<Arc<Error>> {
         self.closed.borrow().clone()
     }
 
-    /// Wait for a peer disconnect, protocol failure, timeout or local shutdown.
+    /// Wait for a peer disconnect, protocol failure, timeout or local
+    /// shutdown. By then the socket is closed, and no more replies or events
+    /// will arrive.
     pub async fn closed(&self) -> Arc<Error> {
         let mut closed = self.closed.clone();
         loop {
@@ -333,13 +341,13 @@ impl Qmp {
         }
     }
 
-    /// Close the connection and wait until the driver has stopped. Pending
+    /// Close the connection and wait until its socket is closed. Pending
     /// callers fail with [`Error::Disconnected`].
     ///
     /// It takes `&self`, unlike the guest agent's synchronous
     /// [`Qga::shutdown`](crate::qga::Qga::shutdown): a QMP client is shared,
     /// as through `Arc<Qmp>`, while other tasks await replies, and the
-    /// driver that owns the socket must stop, which is awaited here.
+    /// driver that owns the socket must close it, which is awaited here.
     pub async fn shutdown(&self) {
         let _ = self.requests.send(Command::Shutdown);
         let _ = self.closed().await;
@@ -505,10 +513,29 @@ impl Qmp {
         if self.requests.send(Command::Request(request, waiter)).is_err() {
             return Err(self.lost().await);
         }
-        match reply.await {
-            Ok(result) => result,
-            Err(_) => Err(self.lost().await),
+        match self.outcome(reply).await {
+            Some(result) => result,
+            None => Err(self.lost().await),
         }
+    }
+
+    /// Wait for the outcome of a request, `None` if the driver is gone
+    /// without one. The outcome alone could be awaited forever: a request
+    /// that is sent while the driver drops its end of the channel can stay
+    /// in the channel, and the sender of its outcome with it.
+    async fn outcome(
+        &self,
+        mut reply: oneshot::Receiver<Result<Box<RawValue>>>,
+    ) -> Option<Result<Box<RawValue>>> {
+        let mut gone = pin!(self.requests.closed());
+        poll_fn(|cx| {
+            if let Poll::Ready(outcome) = Pin::new(&mut reply).poll(cx) {
+                return Poll::Ready(outcome.ok());
+            }
+            // The driver drops its end after it sent the last outcome.
+            gone.as_mut().poll(cx).map(|()| reply.try_recv().ok())
+        })
+        .await
     }
 }
 
@@ -542,11 +569,15 @@ const BUDGET: usize = 64;
 /// The driver: one poll loop over the connection's engine, the handle's
 /// requests, the socket and one timer.
 struct Driver<S: Socket> {
-    // A driver that is dropped drops its fields in order: the socket closes
-    // before the calls fail and the events end.
+    // A driver that is dropped drops its fields in order, which is the order
+    // of `end`: the socket closes, the closure is reported, and only then do
+    // the calls fail and the events end.
     socket: S,
+    closing: Closing,
     inbound: Inbound,
     connection: QmpConnection<Waiter>,
+    // The calls that fail with the connection, for `end`.
+    failed: Vec<(Waiter, Error)>,
     requests: mpsc::UnboundedReceiver<Command>,
     events: mpsc::Sender<QmpEvent>,
     shared: Arc<Shared>,
@@ -618,13 +649,17 @@ impl<S: Socket> Driver<S> {
         else {
             return false;
         };
-        match written {
-            Ok(0) => self
-                .connection
-                .close(io::Error::from(io::ErrorKind::WriteZero).into()),
-            Ok(n) => self.connection.advance(n),
-            Err(error) => self.connection.close(error.into()),
-        }
+        let error = match written {
+            Ok(0) => io::ErrorKind::WriteZero.into(),
+            Ok(n) => {
+                self.connection.advance(n);
+                return true;
+            }
+            Err(error) => error,
+        };
+        self.connection.write_failed(error, &mut self.inbound, |buf| {
+            self.socket.read_now(buf)
+        });
         true
     }
 
@@ -645,16 +680,24 @@ impl<S: Socket> Driver<S> {
         true
     }
 
-    /// Send the outcomes to their callers and queue the events.
+    /// Send the outcomes to their callers and queue the events. Once the
+    /// connection is closed, only the replies are sent: the calls that fail
+    /// must not do so before `end` has reported the closure.
     fn deliver(&mut self) -> bool {
         // The depth is current before a caller learns its outcome.
         self.shared
             .depth
             .store(self.connection.queue_depth(), Ordering::Relaxed);
+        let closed = self.connection.close_reason().is_some();
         let mut progress = false;
         while let Some(output) = self.connection.poll_output() {
             progress = true;
             match output {
+                Output::Reply(waiter, Err(error))
+                    if closed && !matches!(error, Error::Remote(_)) =>
+                {
+                    self.failed.push((waiter, error));
+                }
                 Output::Reply(waiter, result) => {
                     let _ = waiter.send(result);
                 }
@@ -700,15 +743,23 @@ impl<S: Socket> Driver<S> {
         self.timer = None;
         self.connection.handle_timeout(S::now().max(deadline))
     }
+
+    /// End the connection, which closed for `reason`: close the socket,
+    /// report the closure, and only then fail the calls and end the events.
+    fn end(mut self, reason: Arc<Error>) {
+        drop(self.socket);
+        self.closing.reason = Some(reason);
+        drop(self.closing);
+        for (waiter, error) in self.failed {
+            let _ = waiter.send(Err(error));
+        }
+    }
 }
 
-/// Run the driver to its end and report the closure.
-async fn drive<S: Socket>(mut driver: Driver<S>, mut closing: Closing) {
-    closing.reason = Some(poll_fn(|cx| driver.poll(cx)).await);
-    // The socket closes before the connection is reported closed.
-    drop(driver.socket);
-    drop(driver.events);
-    drop(closing);
+/// Run the driver to its end.
+async fn drive<S: Socket>(mut driver: Driver<S>) {
+    let reason = poll_fn(|cx| driver.poll(cx)).await;
+    driver.end(reason);
 }
 
 #[cfg(test)]
@@ -717,7 +768,6 @@ mod tests {
     use crate::socket::sealed::Sealed;
     use std::{
         cell::Cell,
-        pin::pin,
         sync::atomic::AtomicBool,
         task::{Wake, Waker},
     };
@@ -779,6 +829,10 @@ mod tests {
             Poll::Ready(Ok(self.input.len()))
         }
 
+        fn read_now(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!("no write to a scripted socket fails")
+        }
+
         fn poll_write(
             &mut self,
             _: &mut Context<'_>,
@@ -818,14 +872,16 @@ mod tests {
         let closing = Closing { closed, shared: shared.clone(), reason: None };
         let driver = Driver {
             socket,
+            closing,
             inbound: Inbound::new(),
             connection: QmpConnection::new(&options, false, Vec::new()),
+            failed: Vec::new(),
             requests,
             events,
             shared,
             timer: None,
         };
-        (drive(driver, closing), request_tx, event_rx)
+        (drive(driver), request_tx, event_rx)
     }
 
     /// Send a request whose deadline is `after` now, and return where its
@@ -905,6 +961,44 @@ mod tests {
             Ok(Err(Error::Disconnected(reason)))
                 if matches!(*reason, Error::Timeout { .. })
         ));
+    }
+
+    // `send` finds the channel open and only then puts the request in it. In
+    // between, another thread can drop the driver, which closes the channel
+    // and empties it, and the request stays.
+    #[test]
+    fn a_request_that_the_driver_leaves_behind_fails_with_the_closure() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let shared = Arc::new(Shared::default());
+        let (requests, mut channel) = mpsc::unbounded_channel();
+        let (closed_tx, closed) = watch::channel(None);
+        let greeting = json!({
+            "version": {
+                "qemu": {"major": 11, "minor": 1, "micro": 3},
+                "package": "",
+            },
+            "capabilities": [],
+        });
+        let qmp = Qmp {
+            greeting: serde_json::from_value(greeting).unwrap(),
+            peer: Peer { version: (11, 1, 3), commands: None },
+            oob: false,
+            options: ClientOptions::default(),
+            requests,
+            closed,
+            shared: shared.clone(),
+            clock: Instant::now,
+        };
+        let mut call = pin!(qmp.execute_raw::<Value>("slow", json!({})));
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        drop(Closing { closed: closed_tx, shared, reason: None });
+        channel.close();
+        assert!(matches!(
+            call.poll(&mut cx),
+            Poll::Ready(Err(Error::Disconnected(reason)))
+                if matches!(*reason, Error::Closed)
+        ));
+        assert!(channel.try_recv().is_ok(), "the request stayed");
     }
 
     /// Whether the waker was woken.

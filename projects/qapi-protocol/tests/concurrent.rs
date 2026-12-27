@@ -5,12 +5,12 @@ use qapi_protocol::{
 };
 use serde_json::{Value, json};
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     io::Read,
     os::unix::net::UnixStream,
     pin::{Pin, pin},
-    sync::{Arc, OnceLock},
-    task::{Context, Wake, Waker},
+    sync::{Arc, Mutex, OnceLock},
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 
@@ -529,14 +529,93 @@ fn closed_by_client(mut peer: &UnixStream) -> bool {
     }
 }
 
+/// The ways a QMP connection ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Shutdown,
+    PeerHangsUp,
+    BadPeer,
+    CallTimeout,
+    DriverDropped,
+    DriverNeverPolled,
+}
+
+// A caller that sees any sign of the end may reconnect at once: QEMU's
+// monitor serves one client at a time, and `is_closed()` must not say that
+// the old connection still works.
 #[tokio::test]
-async fn the_socket_closes_before_the_events_end_and_the_closure_is_reported() {
-    let (client, mut events, driver, _peer, socket) = with_driver().await;
-    let mut end = pin!(async { tokio::join!(client.closed(), events.recv()) });
-    let at_end = AtWake::on(end.as_mut(), move || closed_by_client(&socket));
-    tokio::join!(driver, client.shutdown());
-    assert_eq!(at_end.seen.get(), Some(&true));
-    assert!(end.await.1.is_none());
+async fn the_socket_and_the_client_are_closed_before_anyone_learns_of_the_end()
+{
+    for end in [
+        End::Shutdown,
+        End::PeerHangsUp,
+        End::BadPeer,
+        End::CallTimeout,
+        End::DriverDropped,
+        End::DriverNeverPolled,
+    ] {
+        let (client, mut events, mut driver, mut peer, socket) =
+            with_driver().await;
+        let look = || {
+            let (client, socket) = (client.clone(), socket.clone());
+            move || (closed_by_client(&socket), client.is_closed())
+        };
+        let call = |name, duration| {
+            client.execute_raw_with_timeout::<Value>(name, json!({}), duration)
+        };
+        let deadline = Duration::from_secs(60);
+        let mut in_flight = pin!(call("in-flight", deadline));
+        let at_in_flight = AtWake::on(in_flight.as_mut(), look());
+        if end != End::DriverNeverPolled {
+            tokio::select! {
+                () = &mut driver => panic!("the driver ended"),
+                sent = peer.recv_command() => {
+                    assert_eq!(sent.unwrap().0, "in-flight");
+                }
+            }
+        }
+        let mut later = pin!(call("later", 2 * deadline));
+        let at_later = AtWake::on(later.as_mut(), look());
+        let mut closed = pin!(client.closed());
+        let at_closed = AtWake::on(closed.as_mut(), look());
+        let mut event = pin!(events.recv());
+        let at_events_end = AtWake::on(event.as_mut(), look());
+        match end {
+            End::Shutdown => {
+                tokio::join!(client.shutdown(), driver);
+            }
+            End::PeerHangsUp => {
+                socket.shutdown(std::net::Shutdown::Write).unwrap();
+                driver.await;
+            }
+            End::BadPeer => {
+                // An event's data must be an object.
+                peer.send_event("BAD", json!([])).await.unwrap();
+                driver.await;
+            }
+            End::CallTimeout => {
+                tokio::time::pause();
+                tokio::time::advance(deadline).await;
+                driver.await;
+                tokio::time::resume();
+            }
+            End::DriverDropped | End::DriverNeverPolled => drop(driver),
+        }
+        for (who, at_wake) in [
+            ("the call in flight", at_in_flight),
+            ("a later call", at_later),
+            ("closed()", at_closed),
+            ("the events", at_events_end),
+        ] {
+            let Some((socket, client)) = at_wake.seen.get() else {
+                panic!("{end:?}: {who} did not learn of it");
+            };
+            assert!(socket, "{end:?}: the socket is open for {who}");
+            assert!(client, "{end:?}: the client is open for {who}");
+        }
+        assert!(in_flight.await.is_err() && later.await.is_err());
+        assert!(event.await.is_none());
+    }
 }
 
 // A driver is dropped with its runtime, by an abort, or as the branch of a
@@ -590,6 +669,139 @@ async fn dropping_the_client_ends_the_driver_and_the_events() {
     assert!(ended.is_ok(), "the driver still runs");
     assert!(closed_by_client(&socket));
     assert!(events.recv().await.is_none());
+}
+
+// QEMU answers `quit` and hangs up. The driver may find both at once, and a
+// caller that waits for the reply or the closure must get the reply.
+#[tokio::test]
+async fn a_reply_that_comes_with_the_end_is_returned_before_the_closure() {
+    for succeeds in [true, false] {
+        let (client, _events, mut driver, mut peer, _) = with_driver().await;
+        let mut quit = pin!(client.execute_raw::<Value>("quit", json!({})));
+        let handle = client.clone();
+        let at_reply = AtWake::on(quit.as_mut(), move || handle.is_closed());
+        tokio::select! {
+            () = &mut driver => panic!("the driver ended"),
+            sent = peer.recv_command() => assert_eq!(sent.unwrap().0, "quit"),
+        }
+        if succeeds {
+            peer.send_return(json!({})).await.unwrap();
+        } else {
+            peer.send_error("GenericError", "not now").await.unwrap();
+        }
+        drop(peer);
+        driver.await;
+        assert_eq!(at_reply.seen.get(), Some(&false), "the closure was first");
+        assert!(client.is_closed());
+        match quit.await {
+            Ok(_) => assert!(succeeds),
+            Err(Error::Remote(_)) => assert!(!succeeds),
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+}
+
+// On another thread, a caller can run as soon as it is woken. Even then it
+// finds its own timeout, not the closure that comes with it.
+#[tokio::test]
+async fn an_expired_call_has_its_timeout_as_soon_as_it_is_woken() {
+    let (client, _events, mut driver, mut peer, _) = with_driver().await;
+    let deadline = Duration::from_secs(60);
+    let call = Arc::new(Mutex::new(Box::pin(async move {
+        client
+            .execute_raw_with_timeout::<Value>("slow", json!({}), deadline)
+            .await
+    })));
+    let woken = call.clone();
+    let at_wake = AtWake::on(call.lock().unwrap().as_mut(), move || {
+        let mut cx = Context::from_waker(Waker::noop());
+        woken.lock().unwrap().as_mut().poll(&mut cx)
+    });
+    tokio::select! {
+        () = &mut driver => panic!("the driver ended"),
+        sent = peer.recv_command() => assert_eq!(sent.unwrap().0, "slow"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(deadline).await;
+    driver.await;
+    let found = at_wake.seen.get();
+    assert!(
+        matches!(
+            found,
+            Some(Poll::Ready(Err(Error::Timeout {
+                phase: TimeoutPhase::AfterDispatch,
+                ..
+            })))
+        ),
+        "{found:?}"
+    );
+}
+
+// tokio pretends that nothing is ready for a task that spent its budget. Such
+// a call sees that the driver is gone, but not at once that it was answered.
+#[tokio::test]
+async fn a_call_without_budget_still_finds_its_reply() {
+    let (client, _events, mut driver, mut peer, _) = with_driver().await;
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut quit = pin!(client.execute_raw::<Value>("quit", json!({})));
+    assert!(quit.as_mut().poll(&mut cx).is_pending());
+    tokio::select! {
+        () = &mut driver => panic!("the driver ended"),
+        sent = peer.recv_command() => assert_eq!(sent.unwrap().0, "quit"),
+    }
+    peer.send_return(json!({})).await.unwrap();
+    drop(peer);
+    driver.await;
+    let quit = poll_fn(|cx| {
+        while pin!(tokio::task::consume_budget()).poll(cx).is_ready() {}
+        quit.as_mut().poll(cx)
+    });
+    assert_eq!(quit.await.unwrap(), json!({}));
+}
+
+// QEMU answers `quit`, sends its last events and hangs up. If another call
+// is made meanwhile, its write fails before the driver has read any of it.
+#[tokio::test]
+async fn a_failed_write_loses_no_reply_and_no_event_that_arrived() {
+    let (client, mut events, mut driver, mut peer, _) = with_driver().await;
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut quit = pin!(client.execute_raw::<Value>("quit", json!({})));
+    assert!(quit.as_mut().poll(&mut cx).is_pending());
+    tokio::select! {
+        () = &mut driver => panic!("the driver ended"),
+        sent = peer.recv_command() => assert_eq!(sent.unwrap().0, "quit"),
+    }
+    peer.send_return(json!({})).await.unwrap();
+    peer.send_event("SHUTDOWN", json!({})).await.unwrap();
+    drop(peer);
+    let mut status =
+        pin!(client.execute_raw::<Value>("query-status", json!({})));
+    assert!(status.as_mut().poll(&mut cx).is_pending());
+    driver.await;
+    assert_eq!(quit.await.unwrap(), json!({}));
+    assert_eq!(events.try_recv().unwrap().event, "SHUTDOWN");
+    // The hangup is the reason, not the write that failed because of it.
+    assert!(matches!(
+        status.await,
+        Err(Error::Disconnected(reason)) if matches!(*reason, Error::Closed)
+    ));
+}
+
+// No event is queued after the closure, so `try_recv` until `None` then
+// misses none.
+#[tokio::test]
+async fn the_last_events_are_queued_before_the_closure_is_reported() {
+    let (client, events, driver, mut peer, _) = with_driver().await;
+    let events = Mutex::new(events);
+    let mut closed = pin!(client.closed());
+    let at_closed = AtWake::on(closed.as_mut(), move || {
+        events.lock().unwrap().try_recv().map(|event| event.event)
+    });
+    // The driver finds the event and the end of the input in one poll.
+    peer.send_event("SHUTDOWN", json!({})).await.unwrap();
+    drop(peer);
+    driver.await;
+    assert_eq!(at_closed.seen.get(), Some(&Some("SHUTDOWN".to_owned())));
 }
 
 #[tokio::test]

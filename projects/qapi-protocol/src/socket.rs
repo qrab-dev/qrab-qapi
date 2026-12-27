@@ -37,6 +37,11 @@ pub trait Socket:
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>>;
 
+    /// Read into `buf` what has arrived, without waiting, also if the
+    /// runtime's reactor has not reported it yet.
+    #[doc(hidden)]
+    fn read_now(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+
     /// Write a prefix of `buf`, with `fds` as SCM_RIGHTS in the same
     /// `sendmsg` when there are any.
     #[doc(hidden)]
@@ -75,6 +80,10 @@ impl Socket for tokio::net::UnixStream {
             &mut buf
         ))?;
         Poll::Ready(Ok(buf.filled().len()))
+    }
+
+    fn read_now(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        Ok(rustix::io::read(&*self, buf)?)
     }
 
     fn poll_write(
@@ -125,6 +134,10 @@ impl Socket for async_io::Async<std::os::unix::net::UnixStream> {
             }
             std::task::ready!(self.poll_readable(cx))?;
         }
+    }
+
+    fn read_now(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        io::Read::read(&mut self.get_ref(), buf)
     }
 
     fn poll_write(

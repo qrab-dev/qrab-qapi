@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::VecDeque,
+    io::Read,
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     sync::Arc,
@@ -388,7 +389,11 @@ impl Qmp {
                     writing = true;
                     break;
                 }
-                Err(error) => self.connection.close(error.into()),
+                Err(error) => {
+                    let Channel { socket, inbound } = &mut *channel;
+                    self.connection
+                        .write_failed(error, inbound, |buf| socket.read(buf));
+                }
             }
         }
         if self.connection.close_reason().is_some() {

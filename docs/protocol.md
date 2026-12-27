@@ -196,11 +196,23 @@ a command did not execute.
 
 `shutdown(&self)` works through `Arc<Qmp>`, wakes both dispatched callers and
 those still queued, closes the socket and ends the driver. It is async because
-it waits for the driver to stop, while the guest agent's `shutdown(&mut self)`,
-on a client with one owner and no task, only drops the socket. Dropping the
-owner ends the driver with the same cleanup. `is_closed()`, `close_reason()`
-and `closed().await` expose connection lifecycle. Pending callers share the
-original failure via `Error::Disconnected`.
+it waits for the driver to close the socket, while the guest agent's
+`shutdown(&mut self)`, on a client with one owner and no task, only drops the
+socket. Dropping the owner ends the driver with the same cleanup. `is_closed()`,
+`close_reason()` and `closed().await` expose connection lifecycle. Pending
+callers share the original failure via `Error::Disconnected`.
+
+A peer may answer a call and send its last events right before it hangs up, as
+QEMU does after `quit`. They still arrive when a failed write is the first sign
+of the hangup. The closure is then the one that a read finds, and the failed
+write only if it finds none.
+
+The connection ends in one order, also when its driver is dropped: the socket
+closes, the closure is on record, and only then do the pending calls fail and
+the events end. A caller that sees either can rely on `is_closed()` and
+reconnect at once. Once `closed().await` returns, no more replies or events
+arrive: a call that still waits fails, and once `try_recv()` returns `None`, no
+event follows.
 
 Events within `max_event_bytes` are parsed once and delivered without blocking
 replies. `QmpEvents::recv().await` waits for the next one and returns `None`
@@ -286,10 +298,10 @@ deadlines and the errors are those of the async clients. What differs:
   `wait_event(timeout)` waits for one: `Ok(None)` when none arrived in time,
   and `Error::Disconnected` once the connection is closed and the queue is
   empty. A client that only watches events calls `wait_event` in a loop.
-- A call reads what the peer sent before it writes its request, so the last
-  events and the closure of a peer that went away are seen first: the call
-  fails with `Error::Disconnected` holding that closure, not with the error
-  of a write to a closed socket.
+- A call reads what the peer sent before it writes its request, and again
+  after a failed write. So the last events and the closure of a peer that
+  went away are seen first: the call fails with `Error::Disconnected` holding
+  that closure, not with the error of a write to a closed socket.
 - A call waits in `poll` for the socket or its deadline, whichever comes
   first.
 - `shutdown(&mut self)` closes the socket at once. `is_closed()` and

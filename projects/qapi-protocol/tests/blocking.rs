@@ -15,9 +15,14 @@ use qapi_protocol::{
 };
 use serde_json::{Value, json};
 use std::{
+    fs::File,
     future::Future,
-    io::{ErrorKind, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    io::{ErrorKind, IoSlice, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::AsFd,
+        unix::net::{UnixListener, UnixStream},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -433,6 +438,51 @@ fn the_last_events_and_the_closure_of_a_peer_come_before_the_next_call() {
     assert!(matches!(qmp.close_reason().as_deref(), Some(Error::Closed)));
     assert_eq!(qmp.try_event().unwrap().event, "SHUTDOWN");
     assert!(qmp.try_event().is_none());
+}
+
+/// Send `event` with a descriptor, which the client drops: a read returns no
+/// more than one message that carries any.
+fn send_alone(socket: impl AsFd, event: &Value) {
+    use rustix::net::{
+        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg,
+    };
+    let bytes = format!("{event}\r\n");
+    let null = File::open("/dev/null").unwrap();
+    let fds = [null.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+    let iov = [IoSlice::new(bytes.as_bytes())];
+    let sent = sendmsg(&socket, &iov, &mut control, SendFlags::empty());
+    assert_eq!(sent.unwrap(), bytes.len());
+}
+
+// A call reads the socket before it writes, for a bounded number of reads.
+// This peer leaves more than they find, so the write fails with input left,
+// as it also does if the peer hangs up between the last read and the write.
+#[test]
+fn a_failed_write_loses_no_event_that_arrived() {
+    const EVENTS: usize = 70;
+    let (stream, peer) = support::peer(|stream| async move {
+        let socket = stream.as_fd().try_clone_to_owned().unwrap();
+        let mut session = QmpSession::from_stream(stream);
+        session.send_greeting(11, 1, 3).await.unwrap();
+        session.negotiate().await.unwrap();
+        let event = json!({
+            "event": "STOP",
+            "timestamp": {"seconds": 1, "microseconds": 0},
+        });
+        for _ in 0..EVENTS {
+            send_alone(&socket, &event);
+        }
+    });
+    let mut qmp = Qmp::from_stream(stream).unwrap();
+    peer.join().unwrap();
+    assert!(matches!(
+        qmp.execute(&QueryStatus::default()),
+        Err(Error::Disconnected(reason)) if matches!(*reason, Error::Closed)
+    ));
+    assert_eq!(std::iter::from_fn(|| qmp.try_event()).count(), EVENTS);
 }
 
 #[test]

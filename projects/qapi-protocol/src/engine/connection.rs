@@ -9,6 +9,7 @@ use crate::{
 use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    io,
     os::fd::OwnedFd,
     sync::Arc,
     time::{Duration, Instant},
@@ -20,6 +21,10 @@ pub const QMP_QUEUE_CAPACITY: usize = 8;
 pub(crate) const OOB_CAPACITY: usize = 8;
 /// Linux's SCM_MAX_FD: `sendmsg` refuses more descriptors in one message.
 pub(crate) const MAX_FDS: usize = 253;
+/// The most reads after a failed write, so that a peer that takes no more
+/// input but sends without pause cannot keep the connection from closing.
+/// They hold far more than a socket buffer of the default size.
+const LAST_READS: usize = 64;
 
 /// A request for the connection: the command object without its ID, the
 /// descriptors to send with its first bytes, whether it is out of band,
@@ -189,7 +194,8 @@ struct Writing {
 ///
 /// The client [`submit`](Self::submit)s requests, writes what
 /// [`poll_transmit`](Self::poll_transmit) gives it and records each write
-/// with [`advance`](Self::advance), passes what it reads to
+/// with [`advance`](Self::advance), or with
+/// [`write_failed`](Self::write_failed), passes what it reads to
 /// [`handle_input`](Self::handle_input), wakes at
 /// [`poll_timeout`](Self::poll_timeout) to call
 /// [`handle_timeout`](Self::handle_timeout), and routes
@@ -480,6 +486,41 @@ impl<W> QmpConnection<W> {
         self.fail(Arc::new(reason));
     }
 
+    /// Close the connection because a write failed with `error`, but first
+    /// handle what has arrived: a peer that hung up, which fails the write,
+    /// may have answered and sent its last events before that. The reason is
+    /// then how the input ends, as when a read finds the hangup, and `error`
+    /// if the input goes on. `read` reads from the socket without waiting.
+    pub fn write_failed(
+        &mut self,
+        error: io::Error,
+        inbound: &mut Inbound,
+        mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    ) {
+        let mut reason = error.into();
+        for _ in 0..LAST_READS {
+            match read(inbound.space()) {
+                Ok(0) => {
+                    reason = inbound.eof();
+                    break;
+                }
+                Ok(n) => inbound.filled(n),
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        reason = error.into();
+                    }
+                    break;
+                }
+            }
+            self.handle_input(inbound);
+            // Input that breaks the protocol has closed the connection.
+            if self.closed.is_some() {
+                return;
+            }
+        }
+        self.close(reason);
+    }
+
     fn fail(&mut self, reason: Arc<Error>) {
         if self.closed.is_some() {
             return;
@@ -630,6 +671,111 @@ mod tests {
         assert!(matches!(&replies[1], (0, Ok(raw)) if raw == r#""first""#));
         assert_eq!(connection.queue_depth(), 1);
         assert!(connection.close_reason().is_none());
+    }
+
+    /// Fail the second of two writes, and return what the calls and the
+    /// event queue get and why the connection closed. `read` stands for the
+    /// socket.
+    fn after_a_failed_write(
+        read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    ) -> (Vec<String>, Arc<Error>) {
+        let mut connection = connection(false);
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+        for waiter in 1..=2 {
+            connection
+                .submit(request("quit", false, deadline), waiter)
+                .map_err(|(_, error)| error)
+                .unwrap();
+            let left = connection.poll_transmit(now, |_| true).unwrap();
+            let left = left.bytes.len();
+            connection.advance(if waiter == 1 { left } else { 3 });
+        }
+        let error = io::ErrorKind::BrokenPipe.into();
+        connection.write_failed(error, &mut Inbound::new(), read);
+        assert!(connection.poll_transmit(now, |_| true).is_none());
+        let mut outcomes = Vec::new();
+        while let Some(output) = connection.poll_output() {
+            outcomes.push(match output {
+                Output::Reply(waiter, Ok(raw)) => format!("{waiter}: {raw}"),
+                Output::Reply(waiter, Err(Error::Disconnected(_))) => {
+                    format!("{waiter}: disconnected")
+                }
+                Output::Reply(waiter, Err(error)) => {
+                    panic!("{waiter}: {error:?}")
+                }
+                Output::Event(event) => event.event,
+                Output::EventDropped => "dropped".to_owned(),
+            });
+        }
+        (outcomes, connection.close_reason().unwrap().clone())
+    }
+
+    #[test]
+    fn what_arrived_before_a_write_failed_is_handled_before_the_closure() {
+        use io::ErrorKind::{BrokenPipe, ConnectionReset, WouldBlock};
+        let reply = "{\"return\": {}, \"id\": 1}\r\n";
+        let event = "{\"event\": \"SHUTDOWN\", \"data\": {}, \
+                     \"timestamp\": {\"seconds\": 1, \"microseconds\": 2}}\r\n";
+        let whole = format!("{reply}{event}");
+        // An event after what breaks the protocol is no longer handled.
+        let broken = format!("{{\"return\": {{}}}}\r\n{event}");
+        let truncated = &whole[..whole.len() - 9];
+        let answered = ["1: {}", "SHUTDOWN", "2: disconnected"];
+        let neither = ["1: disconnected", "2: disconnected"];
+        // What the reads return after the input, and why the connection
+        // closes: for how the input ends, also when it breaks the protocol,
+        // and for the failed write only if the input goes on.
+        type Case<'a> = (&'a str, Option<io::ErrorKind>, &'a [&'a str], Error);
+        let violation = Error::Protocol;
+        let cases: [Case; 6] = [
+            (&whole, None, &answered, Error::Closed),
+            (&whole, Some(ConnectionReset), &answered, {
+                Error::Io(ConnectionReset.into())
+            }),
+            (&whole, Some(WouldBlock), &answered, Error::Io(BrokenPipe.into())),
+            ("", None, &neither, Error::Closed),
+            (truncated, None, &["1: {}", "2: disconnected"], {
+                violation(ProtocolViolation::Truncated)
+            }),
+            (&broken, None, &neither, {
+                violation(ProtocolViolation::MissingResponseId)
+            }),
+        ];
+        for (input, end, expected, closed_for) in cases {
+            // The input comes in reads of any length.
+            let mut left = input.as_bytes();
+            let (outcomes, reason) = after_a_failed_write(|buf| {
+                let n = left.len().min(7);
+                if n == 0
+                    && let Some(kind) = end
+                {
+                    return Err(kind.into());
+                }
+                buf[..n].copy_from_slice(&left[..n]);
+                left = &left[n..];
+                Ok(n)
+            });
+            assert_eq!(outcomes, expected, "{input} {end:?}");
+            assert_eq!(
+                format!("{reason:?}"),
+                format!("{closed_for:?}"),
+                "{input} {end:?}"
+            );
+        }
+    }
+
+    // A peer can stop taking input and still send.
+    #[test]
+    fn a_peer_that_sends_without_pause_does_not_hold_a_failed_write() {
+        let mut reads = 0;
+        let (_, reason) = after_a_failed_write(|buf| {
+            reads += 1;
+            assert!(reads <= 1000, "the connection does not close");
+            buf.fill(b'\n');
+            Ok(buf.len())
+        });
+        assert!(matches!(&*reason, Error::Io(_)), "{reason:?}");
     }
 
     #[test]

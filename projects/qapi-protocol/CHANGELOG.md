@@ -5,6 +5,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the version numbers follow the policy in the repository's
 `docs/versioning.md`.
 
+## Unreleased
+
+- A QMP connection ends in one order, also when its driver is dropped: the
+  socket closes, `Qmp::is_closed` and `Qmp::close_reason` say so, and only
+  then do the pending calls fail and the events end. Before, a call failed
+  before the client said that it was closed, so on a multi-thread runtime a
+  caller that checked `is_closed` to decide whether to reconnect could find
+  the connection open. When a running driver was dropped, `Qmp::closed` could
+  return before the socket had closed.
+- A QMP call that one thread makes while the connection ends on another fails
+  with `Error::Disconnected`. Before, it could wait forever, which was rare.
+- A write that fails because the peer hung up no longer discards what the
+  peer sent before. With QEMU, `quit` could fail although it was answered,
+  and the last events, such as `SHUTDOWN`, could be lost. The blocking QMP
+  client could lose the last events in the same way. The reason for the
+  closure is now the one that a read finds, such as `Error::Closed`, and the
+  failed write only if it finds none.
+
 ## 0.2.3
 
 - Mock sessions answer a command with its own `QapiCommand::Returns` type:
